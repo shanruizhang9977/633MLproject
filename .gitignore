@@ -1,0 +1,77 @@
+# Datasets, annotations, downloaded archives, and pretrained model caches.
+/archives/
+/cache/
+/clip_train/
+datasets/
+datasets*/
+data/
+
+# Training/evaluation results and validation artifacts.
+/output/
+/outputs/
+/validation/
+checkpoints/
+wandb/
+runs/
+logs/
+*.log
+slurm-*.out
+job_output*
+
+# Model weights, serialized arrays, archives, and generated binaries.
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.bin
+*.onnx
+*.h5
+*.hdf5
+*.npy
+*.npz
+*.pkl
+*.pickle
+*.tar
+*.tar.*
+*.tgz
+*.zip
+*.gz
+*.bz2
+*.xz
+*.7z
+*.part
+
+# Python environments and generated files.
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+
+# Credentials, local tool settings, locks, and completion markers.
+.env
+.env.*
+!.env.example
+.aws/
+.ssh/
+.codex/
+.agents/
+*.pem
+*.key
+*.lock
+*.done
+.extracted/
+.DS_Store
+.vscode/
+.idea/
+
+# Local Git export artifacts.
+/sogclr_hprc.bundle
+/source-repository/
