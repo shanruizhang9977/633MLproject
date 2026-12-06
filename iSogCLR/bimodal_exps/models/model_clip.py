@@ -104,7 +104,7 @@ class CLIP(nn.Module):
             raise NotImplementedError
 
 
-    def forward(self, image, text, idx, text_idx, epoch, max_epoch):
+    def forward(self, image, text, idx, text_idx, epoch, max_epoch, gamma=None):
         if self.learnable_temp:
             with torch.no_grad():
                 if not self.personalized_tau:
@@ -162,7 +162,7 @@ class CLIP(nn.Module):
                 text_ids = concat_all_gather(text_idx)
             else:
                 image_ids, text_ids = idx, text_idx
-            loss_ita, avg_image_tau, avg_text_tau = self.criterion(image_feat, text_feat, image_ids, text_ids, epoch)
+            loss_ita, avg_image_tau, avg_text_tau = self.criterion(image_feat, text_feat, image_ids, text_ids, epoch, gamma=gamma)
             if not self.learnable_temp:
                 avg_tau = torch.tensor(self.temp)
             else:

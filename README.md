@@ -1,6 +1,6 @@
 # SogCLR on Texas A&M Grace
 
-The source matches the supplied assignment code with the previously prepared single-GPU full resume patch. Training hyperparameters and augmentation remain unchanged. Unlike Colab, this uses Slurm and local cluster files. Training and evaluation outputs are saved on the filesystem, including resume_latest.pth and per-epoch weights.
+The source matches the supplied assignment code with the previously prepared single-GPU full resume patch. Training hyperparameters and augmentation remain unchanged. Unlike Colab, this uses Slurm and local cluster files. Training and evaluation outputs are saved on the filesystem, including `resume_latest.pth` and the final `checkpoint_30.pth`.
 
 ## Get the code on another computer
 
@@ -43,14 +43,50 @@ If external access is blocked on compute nodes this cache is required. Use the s
 ## Submit from project directory
 
 ```
-sbatch train.slurm
+sbatch train.slurm  # AdamW baseline
 squeue -u "$USER"
 tail -f sogclr_train_JOBID.log
 ```
 
+## Optimizer comparison
+
+Every loss/optimizer pair is one isolated run under `runs/`, named simply as
+`<loss>__<optimizer>` - for example, `runs/sogclr__adamw/`. Fixed settings
+(30 epochs, batch size 128, seed 42, and optimizer defaults) live in
+`run_manifest.json` and `args.json`, rather than cluttering the folder name.
+The run directory contains full checkpoint state, Slurm-captured
+training/evaluation logs, and an `evaluation/` directory. Evaluation resolves
+and uses the same directory, so results cannot overwrite another model.
+
+The comparison set is AdamW, Adam, and SGD with Nesterov momentum 0.9. The
+configured SGD starting point is learning rate 0.03 and weight decay 0.0001;
+tune the learning rate on validation data before making a final optimizer claim.
+
+```bash
+# Each command produces a separate, self-contained run directory.
+bash submit_train.sh                              # AdamW
+SOGCLR_OPTIMIZER=adam bash submit_train.sh        # Adam
+SOGCLR_OPTIMIZER=sgd bash submit_train.sh         # SGD + Nesterov momentum
+SOGCLR_LOSS=cyclip bash submit_train.sh            # CyCLIP + AdamW
+
+# Evaluate the matching finished run, writing into that run's evaluation/ directory.
+SOGCLR_OPTIMIZER=sgd sbatch evaluate.slurm
+```
+
+Use `SOGCLR_RUN_NAME=short-description` to choose a readable folder name, or
+`SOGCLR_RUN_DIR=output/sogclr_cc3m_g0.8_e30` to resume the legacy baseline
+directory after downloading it from Grace. For a future non-default SogCLR
+gamma, `SOGCLR_GAMMA=0.6` automatically adds `__gamma0p6` to the folder name.
+
 Edit the optional account line or submit with `sbatch --account=YOUR_ACCOUNT train.slurm` if needed. The GPU job is limited to 24 hours; use the appropriate Grace time/account policies. `--gres=gpu:1` requests one available NVIDIA GPU, without choosing a model. To request a T4, use `--gres=gpu:t4:1`; GPU type affects speed, availability and numerical results.
 
-Checkpoint is written at the end of each epoch to `output/sogclr_cc3m_g0.8_e30/resume_latest.pth`. Resubmit `sbatch train.slurm` after a timeout or interruption; it automatically resumes from that full checkpoint. The code saves model-only `checkpoint_N.pth` files for evaluation. Old model-only checkpoints cannot fully resume. The program does not restart itself after a job ends. Loss of the active epoch is possible when interrupted.
+Training does not run validation after each epoch. It saves only the final
+model-only `checkpoint_30.pth` after epoch 30, while a separate full-state
+`resume_latest.pth` is still written every epoch so interrupted training can
+continue exactly. The full MS-COCO retrieval and ImageNet zero-shot validation
+run once afterward in the separate evaluation job. Old model-only checkpoints
+cannot fully resume. The program does not restart itself after a job ends. Loss
+of the active epoch is possible when interrupted.
 
 When all 30 epochs finish:
 
@@ -58,7 +94,12 @@ When all 30 epochs finish:
 sbatch evaluate.slurm
 ```
 
-Evaluation uses checkpoint_30.pth. Check `sogclr_eval_JOBID.log` and `output/evaluation` for metrics. Jobs access the pretrained caches above. Model and log files remain only as long as the storage filesystem's retention policy permits; copy important results to suitable long-term storage. Do not run two training jobs simultaneously against the same output directory.
+Evaluation loads that run's `checkpoint_30.pth` and writes final metrics to
+its `evaluation/` directory. Its Slurm-captured log is also copied into the run
+directory. Jobs access the pretrained caches above. Model and log files remain
+only as long as the storage filesystem's retention policy permits; copy
+important results to suitable long-term storage. Do not run two jobs against
+the same run directory.
 
 The notebook also requires internet/model access and a CUDA GPU. The Grace
 validation job `20742875` completed successfully on an A100 node (`g090`): all
@@ -113,10 +154,12 @@ plus your existing files. `run_job.sh` therefore extracts the required images to
 the compute node's `$TMPDIR`, validates every annotated training/COCO image path,
 and cleans up its local directory on exit. Archives, captions, model caches,
 checkpoints and logs remain in this project. Evaluation extracts COCO and
-ImageNet; training extracts CC3M and COCO. Resubmission validates the
-dataset-relative image path so a new Slurm temporary directory is accepted.
-The assignment's batch size, optimizer, scheduler, loss, augmentation and
-evaluation calculations are unchanged.
+ImageNet; training extracts CC3M and COCO, while the separate evaluation job
+extracts COCO and ImageNet. Resubmission validates the dataset-relative image
+path so a new Slurm temporary directory is accepted.
+The assignment's batch size, scheduler, augmentation and evaluation
+calculations are unchanged; the selected loss and optimizer are recorded in
+each run manifest.
 
 The completed 30-epoch run used **500 warmup steps** in the first epoch, with
 the learning rate increasing from `1e-5` to `2e-4` at the existing 100-batch
@@ -136,19 +179,21 @@ squeue -u "$USER"
 tail -f sogclr_train_JOBID.log
 ```
 
-`submit_train.sh` refuses to submit another active `sogclr_train` job from this
-project. A second lock protects the training output even if someone bypasses
-the helper and submits `train.slurm` directly. No automatic resubmission loop is
-installed. Run the helper again after the old job has ended.
+`submit_train.sh` refuses to submit another active job for the same run
+directory. A second lock protects that run even if someone bypasses the helper
+and submits `train.slurm` directly. Different run directories are isolated.
+No automatic resubmission loop is installed. Run the helper again after the
+same run's old job has ended.
 
 Full state is published atomically at the end of every epoch, after the scheduler
-step, to `output/sogclr_cc3m_g0.8_e30/resume_latest.pth`. It includes the model,
-optimizer, scheduler, AMP scaler, all plain loss tensors, next epoch and Python,
-NumPy, Torch CPU and CUDA RNG state. An interruption may lose the active epoch.
-With no full checkpoint, training starts from epoch one. Any existing model-only
-checkpoints and their logs are moved into a dated `model_only_backup_*` folder
-before a fresh run; they are never used as full training state. A malformed
-`resume_latest.pth` causes an error and must be inspected.
+step, to the current run directory's `resume_latest.pth`. It includes the
+model, optimizer, scheduler, AMP scaler, all plain loss tensors, next epoch and
+Python, NumPy, Torch CPU and CUDA RNG state. An interruption may lose the active
+epoch. With no full checkpoint, training starts from epoch one. Any existing
+model-only checkpoints and their logs are moved into a dated
+`model_only_backup_*` folder before a fresh run; they are never used as full
+training state. A malformed `resume_latest.pth` causes an error and must be
+inspected.
 
 Evaluation is already queued for the current training run. To inspect it:
 
@@ -161,19 +206,18 @@ For future runs, queue evaluation after the corresponding training job, or
 submit it directly once all 30 epochs complete (check for an existing job first):
 
 ```bash
-sbatch --dependency=afterok:TRAIN_JOBID evaluate.slurm
+SOGCLR_OPTIMIZER=sgd sbatch --dependency=afterok:TRAIN_JOBID evaluate.slurm
 # Or, after successful completion:
-sbatch evaluate.slurm
-tail -f sogclr_eval_JOBID.log
-cat output/evaluation/coco_log.txt
-cat output/evaluation/zeroshot_imagenet_log.txt
+SOGCLR_OPTIMIZER=sgd sbatch evaluate.slurm
+tail -f runs/sogclr__sgd/slurm_evaluate_JOBID.log
+cat runs/sogclr__sgd/evaluation/coco_log.txt
+cat runs/sogclr__sgd/evaluation/zeroshot_imagenet_log.txt
 ```
 
-Evaluation explicitly loads `output/sogclr_cc3m_g0.8_e30/checkpoint_30.pth`.
-This follows the supplied assignment README and original `iSogCLR/eval.slurm`.
-The best-validation-checkpoint selection code is commented out in `clip.py`;
-there is no active ranking or automatic selection among epochs. ImageNet is
-read from the compute node's staged dataset directory.
+Evaluation explicitly loads the selected run directory's `checkpoint_30.pth`.
+It runs the supplied MS-COCO retrieval and ImageNet zero-shot validation once
+after training. ImageNet is read from the compute node's staged dataset
+directory.
 Check job completion with `sacct -j JOBID --format=JobID,State,ExitCode,Elapsed`.
 Scratch survives job termination but is not backed up or intended as archival
 storage; copy final results to long-term storage.

@@ -1,21 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+run_args=(train --loss "${SOGCLR_LOSS:-sogclr}" --optimizer "${SOGCLR_OPTIMIZER:-adamw}" --seed "${SOGCLR_SEED:-42}")
+[[ -n ${SOGCLR_RUN_NAME:-} ]] && run_args+=(--run-name "$SOGCLR_RUN_NAME")
+[[ -n ${SOGCLR_RUN_DIR:-} ]] && run_args+=(--run-dir "$SOGCLR_RUN_DIR")
+[[ -n ${SOGCLR_LR:-} ]] && run_args+=(--lr "$SOGCLR_LR")
+[[ -n ${SOGCLR_WEIGHT_DECAY:-} ]] && run_args+=(--weight-decay "$SOGCLR_WEIGHT_DECAY")
+[[ -n ${SOGCLR_MOMENTUM:-} ]] && run_args+=(--momentum "$SOGCLR_MOMENTUM")
+[[ -n ${SOGCLR_GAMMA:-} ]] && run_args+=(--gamma "$SOGCLR_GAMMA")
+[[ -n ${SOGCLR_GAMMA_FINAL:-} ]] && run_args+=(--gamma-final "$SOGCLR_GAMMA_FINAL")
+[[ -n ${SOGCLR_GAMMA_SCHEDULE:-} ]] && run_args+=(--gamma-schedule "$SOGCLR_GAMMA_SCHEDULE")
 exec 8>.submit_train.lock
 flock 8
-active=$(squeue -h -u "$USER" -n sogclr_train -o '%i|%Z')
+source ./grace_env.sh
+run_dir=$(python run_experiment.py "${run_args[@]}" --print-run-dir)
+job_name="sogclr_$(basename "$run_dir")"
+if [[ ${#job_name} -gt 128 ]]; then
+    echo "Run name is too long for a Slurm job name: $job_name" >&2
+    exit 2
+fi
+active=$(squeue -h -u "$USER" -n "$job_name" -o '%i|%Z')
 while IFS='|' read -r job_id work_dir; do
     if [[ -n $job_id && $work_dir == "$PWD" ]]; then
-        echo "Training job $job_id already exists for $PWD; no duplicate submitted."
+        echo "Training job $job_id already exists for $run_dir; no duplicate submitted."
         exit 0
     fi
 done <<< "$active"
-source ./grace_env.sh
 python prepare_data.py --check-archives --mode all
-if [[ -f output/sogclr_cc3m_g0.8_e30/resume_latest.pth ]]; then
-    python - <<'PY'
+if [[ -f "$run_dir/resume_latest.pth" ]]; then
+    python - "$run_dir/resume_latest.pth" <<'PY'
+from pathlib import Path
+import sys
 import torch
-p = 'output/sogclr_cc3m_g0.8_e30/resume_latest.pth'
+p = Path(sys.argv[1])
 state = torch.load(p, map_location='cpu', weights_only=False)
 required = {'model', 'optimizer', 'scheduler', 'scaler', 'criterion_tensors', 'next_epoch',
             'rng_torch', 'rng_cuda', 'rng_numpy', 'rng_python', 'config'}
@@ -23,7 +40,7 @@ if not isinstance(state, dict) or not required.issubset(state):
     raise SystemExit('resume_latest.pth is not a full checkpoint; inspect it before submitting')
 if state['next_epoch'] >= 30:
     raise SystemExit('All 30 epochs are already complete. Submit evaluate.slurm instead.')
-print('Will resume at epoch', state['next_epoch'] + 1)
+print('Will resume', p, 'at epoch', state['next_epoch'] + 1)
 PY
 fi
-sbatch "$@" train.slurm
+sbatch --job-name="$job_name" "$@" train.slurm

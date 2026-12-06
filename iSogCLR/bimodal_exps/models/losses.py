@@ -84,7 +84,7 @@ class SogCLR_Loss(nn.Module):
     def _sqh(self, x):
         return torch.max(torch.zeros_like(x), x + self.c) ** 2
 
-    def forward(self, image_features, text_features, image_ids, text_ids, epoch):
+    def forward(self, image_features, text_features, image_ids, text_ids, epoch, gamma=None):
         
         #Inputs:
         #    image_features, text_features is l2-normalized tensor
@@ -130,12 +130,13 @@ class SogCLR_Loss(nn.Module):
         # print("g_I:", g_I.mean())
         # print("g_T:", g_T.mean())
 
+        gamma = self.gamma if gamma is None else gamma
         if epoch == 0:
             s_I = g_I
             s_T = g_T
         else:
-            s_I = (1.0-self.gamma) * self.s_I[image_ids] * torch.exp(old_b_I - self.b_I[image_ids]) + self.gamma * g_I.squeeze()
-            s_T = (1.0-self.gamma) * self.s_T[text_ids] * torch.exp(old_b_T - self.b_T[text_ids]) + self.gamma * g_T.squeeze()
+            s_I = (1.0-gamma) * self.s_I[image_ids] * torch.exp(old_b_I - self.b_I[image_ids]) + gamma * g_I.squeeze()
+            s_T = (1.0-gamma) * self.s_T[text_ids] * torch.exp(old_b_T - self.b_T[text_ids]) + gamma * g_T.squeeze()
             s_I = s_I.reshape(g_I.shape)
             s_T = s_T.reshape(g_T.shape)
 

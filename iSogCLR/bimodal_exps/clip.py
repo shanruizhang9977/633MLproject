@@ -34,6 +34,7 @@ from dataset import create_train_dataset, create_val_dataset, create_sampler, cr
 from scheduler import create_scheduler
 from optim import create_optimizer
 from zeroshot_transfer.classes import CIFAR10_CLASSES, CIFAR100_CLASSES, IMAGENET_CLASSES
+from gamma_schedule import gamma_for_epoch
 
 
 from tqdm import tqdm
@@ -61,6 +62,7 @@ def train(model, data_loader, optimizer, tokenizer, epoch, max_epoch, warmup_ste
     metric_logger.add_meter('lamda', utils.SmoothedValue(window_size=1, fmt='{value:.4f}'))
     metric_logger.add_meter('weights_image_pos', utils.SmoothedValue(window_size=1, fmt='{value:.4f}'))
     metric_logger.add_meter('weights_text_pos', utils.SmoothedValue(window_size=1, fmt='{value:.4f}'))
+    metric_logger.add_meter('sogclr_gamma', utils.SmoothedValue(window_size=1, fmt='{value:.4f}'))
 
     header = 'Train Epoch: [{}]'.format(epoch)
     print_freq = 50
@@ -68,6 +70,8 @@ def train(model, data_loader, optimizer, tokenizer, epoch, max_epoch, warmup_ste
     # explicitly measured in training batches rather than scheduler units.
     step_size = WARMUP_STEP_INTERVAL
     warmup_iterations = warmup_steps
+    scheduled_gamma = gamma_for_epoch(args.sogclr_gamma, args.sogclr_gamma_final, epoch, max_epoch,
+                                      args.sogclr_gamma_schedule)
 
     for i,(image, text, idx, text_idx) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
         optimizer.zero_grad()
@@ -81,17 +85,20 @@ def train(model, data_loader, optimizer, tokenizer, epoch, max_epoch, warmup_ste
         optimizer.param_groups[2]["lr"] = optimizer.param_groups[0]["lr"] / 10.0
 
         if grad_scaler is None:
-            loss_ita, info_dict = model(image, text_input, idx=idx, text_idx=text_idx, epoch=epoch, max_epoch=max_epoch)
+            loss_ita, info_dict = model(image, text_input, idx=idx, text_idx=text_idx, epoch=epoch,
+                                         max_epoch=max_epoch, gamma=scheduled_gamma)
             loss_ita.backward()
             optimizer.step()
         else:
             with torch.cuda.amp.autocast():
-                loss_ita, info_dict = model(image, text_input, idx=idx, text_idx=text_idx, epoch=epoch, max_epoch=max_epoch)
+                loss_ita, info_dict = model(image, text_input, idx=idx, text_idx=text_idx, epoch=epoch,
+                                             max_epoch=max_epoch, gamma=scheduled_gamma)
             grad_scaler.scale(loss_ita).backward()
             grad_scaler.step(optimizer)
             grad_scaler.update()
         
         metric_logger.update(loss_ita=loss_ita.item())
+        metric_logger.update(sogclr_gamma=scheduled_gamma)
 
         if args.ita_type in ['sogclr_dro', 'isogclr_new']:
             metric_logger.update(avg_image_tau=info_dict['avg_image_tau'])
@@ -508,9 +515,19 @@ def main(args):
                        'batch_size_train', 'train_frac', 'train_file',
                        'image_encoder', 'text_encoder', 'embed_dim', 'image_res',
                        'seed', 'opt', 'sched', 'lr', 'weight_decay', 'warmup_epochs',
+                       'momentum', 'zs_dataset', 'sogclr_gamma_final', 'sogclr_gamma_schedule',
                        'use_amp', 'world_size', 'temp', 'rho_I', 'rho_T', 'beta_u',
                        'personalized_tau', 'isogclr_temp_net', 'alpha')
-        changed = [key for key in config_keys if resume['config'].get(key) != getattr(args, key)]
+        def saved_config_value(key):
+            # Fixed-gamma checkpoints created before the scheduler existed are
+            # behaviorally identical to the new fixed schedule.
+            if key == 'sogclr_gamma_schedule':
+                return resume['config'].get(key, 'fixed')
+            if key == 'sogclr_gamma_final' and 'sogclr_gamma_schedule' not in resume['config']:
+                return args.sogclr_gamma_final
+            return resume['config'].get(key)
+
+        changed = [key for key in config_keys if saved_config_value(key) != getattr(args, key)]
         # Slurm stages the identical archive under a different node-local root
         # on each submission. Validate the dataset-relative path across jobs.
         saved_image_root = os.path.relpath(resume['config']['train_image_root'], resume['config']['data_path'])
@@ -543,9 +560,6 @@ def main(args):
 
     max_epoch = args.epochs
     warmup_steps = args.warmup_steps
-    best = 0
-    best_epoch = 0
-
     print("Start training")
     start_time = time.time()    
     for epoch in range(start_epoch, max_epoch):
@@ -576,6 +590,21 @@ def main(args):
                 else:
                     zeroshot_results = None
 
+                if args.zs_dataset != 'imagenet' or zeroshot_results is None:
+                    raise ValueError('Course evaluation requires ImageNet zero-shot validation')
+                course_score = (
+                    val_result_coco['txt_r1']
+                    + val_result_coco['img_r1']
+                    + zeroshot_results['zeroshot_top1']
+                ) / 3.0
+                evaluation_summary = {
+                    'course_metric': 'mean(coco_image_to_text_r1, coco_text_to_image_r1, imagenet_zeroshot_top1)',
+                    'course_score': course_score,
+                    'coco': val_result_coco,
+                    'imagenet': zeroshot_results,
+                }
+                print(f"course validation score: {course_score:.4f}")
+
                 # val_result_flickr = itm_eval(score_val_i2t_flickr, score_val_t2i_flickr, val_flickr_loader.dataset.txt2img, val_flickr_loader.dataset.img2txt)  
                 # print("flickr val:", val_result_flickr)
                 # test_result_flickr = itm_eval(score_test_i2t_flickr, score_test_t2i_flickr, test_flickr_loader.dataset.txt2img, test_flickr_loader.dataset.img2txt)    
@@ -593,11 +622,15 @@ def main(args):
             if args.evaluate:                
                 log_stats = {**{f'val_{k}': v for k, v in val_result_coco.items()},
                              # **{f'test_{k}': v for k, v in test_result_coco.items()},                  
+                             'course_score': course_score,
                              'epoch': epoch,
                              'data': 'coco',
                             }
                 with open(os.path.join(args.output_dir, "coco_log.txt"),"a") as f:
                     f.write(json.dumps(log_stats) + "\n")    
+                with open(os.path.join(args.output_dir, 'evaluation_summary.json'), 'w') as f:
+                    json.dump(evaluation_summary, f, indent=2)
+                    f.write('\n')
 
                 # log_stats = {**{f'val_{k}': v for k, v in val_result_flickr.items()},
                 #              **{f'test_{k}': v for k, v in test_result_flickr.items()},                  
@@ -618,31 +651,20 @@ def main(args):
                              'epoch': epoch,
                              'data': 'coco',
                             }
-                with open(os.path.join(args.output_dir, "coco_log.txt"),"a") as f:
-                    f.write(json.dumps(log_stats) + "\n")
-
-                # if val_result_coco['r_mean'] > best:
-                #     save_obj = {
-                #         'model': model_without_ddp.state_dict(),
-                #         'optimizer': optimizer.state_dict(),
-                #         'lr_scheduler': lr_scheduler.state_dict(),
-                #         'args': args,
-                #         'epoch': epoch,
-                #     }
-                #     torch.save(save_obj, os.path.join(args.output_dir, 'checkpoint_best.pth'))  
-                #     best = val_result_coco['r_mean']    
-                #     best_epoch = epoch
-
-                save_obj = {
-                    'model': model_without_ddp.state_dict()
-                }
-                torch.save(save_obj, os.path.join(args.output_dir, 'checkpoint_'+str(epoch+1)+'.pth'))
+                with open(os.path.join(args.output_dir, 'train_log.jsonl'), 'a') as f:
+                    f.write(json.dumps(log_stats) + '\n')
                     
         if args.evaluate: 
             break
            
         # Keep the original scheduler offset (5 units for 500 warmup steps).
         lr_scheduler.step(epoch+args.warmup_epochs+1)
+        if utils.is_main_process() and epoch + 1 == max_epoch:
+            final_model = os.path.join(args.output_dir, f'checkpoint_{max_epoch}.pth')
+            temporary_model = final_model + '.tmp'
+            torch.save({'model': model_without_ddp.state_dict()}, temporary_model)
+            os.replace(temporary_model, final_model)
+            print(f"Final model checkpoint saved: {final_model}", flush=True)
         # The full checkpoint is written after the scheduler step, so it represents
         # the exact state at the start of the next epoch. Publish atomically.
         if not args.distributed and utils.is_main_process():
@@ -678,11 +700,6 @@ def main(args):
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
     print('Training time {}'.format(total_time_str)) 
 
-    if utils.is_main_process():   
-        with open(os.path.join(args.output_dir, "coco_log.txt"),"a") as f:
-            f.write("best epoch: %d"%best_epoch)             
-
-            
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
 
@@ -702,6 +719,8 @@ if __name__ == '__main__':
 
     # optimizer and schedular
     parser.add_argument('--opt', default='adamW')
+    parser.add_argument('--momentum', default=0.9, type=float,
+                        help='momentum used by SGD-family optimizers')
     parser.add_argument('--sched', default='cosine')
     parser.add_argument('--lr', default=2e-4, type=float)
     parser.add_argument('--lr_temp_net', default=1e-6, type=float)
@@ -745,6 +764,8 @@ if __name__ == '__main__':
     parser.add_argument('--vicreg_sim_coeff', default=25.0, type=float)
     parser.add_argument('--vicreg_std_coeff', default=25.0, type=float)
     parser.add_argument('--sogclr_gamma', default=0.8, type=float)
+    parser.add_argument('--sogclr_gamma_final', default=0.2, type=float)
+    parser.add_argument('--sogclr_gamma_schedule', default='fixed', choices=['fixed', 'cosine'])
     parser.add_argument('--rho_I', default=8.0, type=float)
     parser.add_argument('--rho_T', default=8.0, type=float)
     parser.add_argument('--eta_init', default=0.001, type=float)
@@ -777,6 +798,10 @@ if __name__ == '__main__':
         args.warmup_steps = args.warmup_epochs * WARMUP_STEP_INTERVAL
     if args.warmup_steps < 0 or args.warmup_steps % WARMUP_STEP_INTERVAL:
         parser.error('--warmup_steps must be a nonnegative multiple of 100')
+    if not 0.0 < args.sogclr_gamma <= 1.0 or not 0.0 < args.sogclr_gamma_final <= 1.0:
+        parser.error('--sogclr_gamma and --sogclr_gamma_final must be in (0, 1]')
+    if args.sogclr_gamma_schedule != 'fixed' and args.ita_type != 'sogclr':
+        parser.error('--sogclr_gamma_schedule cosine is currently implemented for sogclr only')
     # Retain legacy scheduler units for scheduler construction, epoch offsets,
     # and compatibility checks against existing full resume checkpoints.
     args.warmup_epochs = args.warmup_steps // WARMUP_STEP_INTERVAL
