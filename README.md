@@ -118,6 +118,16 @@ dataset-relative image path so a new Slurm temporary directory is accepted.
 The assignment's batch size, optimizer, scheduler, loss, augmentation and
 evaluation calculations are unchanged.
 
+The completed 30-epoch run used **500 warmup steps** in the first epoch, with
+the learning rate increasing from `1e-5` to `2e-4` at the existing 100-batch
+scheduler cadence, followed by cosine decay. `run_experiment.py` now passes
+`--warmup_steps 500` explicitly. This clarifies the setting and preserves the
+original learning-rate schedule; the completed run does not need retraining.
+Historical configs record this as `warmup_epochs=5`, which meant five
+100-batch intervals rather than five full epochs. The legacy option and
+internal scheduler units remain compatible with existing resume checkpoints.
+The existing checkpoints, saved configs and evaluation results are unchanged.
+
 Submit or resume training with the duplicate-checking helper:
 
 ```bash

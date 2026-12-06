@@ -9,6 +9,8 @@ from .plateau_lr import PlateauLRScheduler
 
 def create_scheduler(args, optimizer):
     num_epochs = args.epochs
+    # clip.py converts explicit warmup_steps to the scheduler's legacy units:
+    # one unit per 100 batches, so 500 warmup steps remains warmup_t=5.
 
     if getattr(args, 'lr_noise', None) is not None:
         lr_noise = getattr(args, 'lr_noise')

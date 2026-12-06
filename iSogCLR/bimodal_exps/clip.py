@@ -39,6 +39,9 @@ from zeroshot_transfer.classes import CIFAR10_CLASSES, CIFAR100_CLASSES, IMAGENE
 from tqdm import tqdm
 
 
+WARMUP_STEP_INTERVAL = 100
+
+
 def train(model, data_loader, optimizer, tokenizer, epoch, max_epoch, warmup_steps, device, scheduler, grad_scaler, args):
     # train
     model.train()
@@ -61,8 +64,10 @@ def train(model, data_loader, optimizer, tokenizer, epoch, max_epoch, warmup_ste
 
     header = 'Train Epoch: [{}]'.format(epoch)
     print_freq = 50
-    step_size = 100
-    warmup_iterations = warmup_steps*step_size  
+    # Preserve the original 100-batch scheduler cadence; warmup_steps is now
+    # explicitly measured in training batches rather than scheduler units.
+    step_size = WARMUP_STEP_INTERVAL
+    warmup_iterations = warmup_steps
 
     for i,(image, text, idx, text_idx) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
         optimizer.zero_grad()
@@ -537,7 +542,7 @@ def main(args):
         del resume
 
     max_epoch = args.epochs
-    warmup_steps = args.warmup_epochs
+    warmup_steps = args.warmup_steps
     best = 0
     best_epoch = 0
 
@@ -636,7 +641,8 @@ def main(args):
         if args.evaluate: 
             break
            
-        lr_scheduler.step(epoch+warmup_steps+1)
+        # Keep the original scheduler offset (5 units for 500 warmup steps).
+        lr_scheduler.step(epoch+args.warmup_epochs+1)
         # The full checkpoint is written after the scheduler step, so it represents
         # the exact state at the start of the next epoch. Publish atomically.
         if not args.distributed and utils.is_main_process():
@@ -707,7 +713,11 @@ if __name__ == '__main__':
     parser.add_argument('--weight_decay', default=0.02, type=float)
     parser.add_argument('--decay_rate', default=1, type=float)
     parser.add_argument('--epochs', default=30, type=int)
-    parser.add_argument('--warmup_epochs', default=5, type=int)
+    warmup_group = parser.add_mutually_exclusive_group()
+    warmup_group.add_argument('--warmup_steps', default=500, type=int,
+                              help='warmup batches in epoch 1; multiple of 100 (default: 500)')
+    warmup_group.add_argument('--warmup_epochs', default=None, type=int,
+                              help='legacy alias: number of 100-batch warmup intervals, not full epochs')
     parser.add_argument('--cooldown_epochs', default=0, type=int)
 
     # training & test settings
@@ -762,6 +772,14 @@ if __name__ == '__main__':
     parser.add_argument('--zs_datafolder', default='./datasets', type=str)
 
     args = parser.parse_args()
+
+    if args.warmup_epochs is not None:
+        args.warmup_steps = args.warmup_epochs * WARMUP_STEP_INTERVAL
+    if args.warmup_steps < 0 or args.warmup_steps % WARMUP_STEP_INTERVAL:
+        parser.error('--warmup_steps must be a nonnegative multiple of 100')
+    # Retain legacy scheduler units for scheduler construction, epoch offsets,
+    # and compatibility checks against existing full resume checkpoints.
+    args.warmup_epochs = args.warmup_steps // WARMUP_STEP_INTERVAL
 
     if args.check_samples_tau:
         args.evaluate = True

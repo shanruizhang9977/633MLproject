@@ -19,7 +19,7 @@ command = [sys.executable, str(script),
     '--train_file', 'cc3m_train_subset.json', '--train_image_root', 'cc3m_subset_100k',
     '--init_model', '--use_amp', '--ita_type', 'sogclr', '--tau_init', '0.01',
     '--sogclr_gamma', '0.8', '--eta_init', '0.03', '--sched', 'cosine',
-    '--no-distributed', '--epochs', '30']
+    '--no-distributed', '--epochs', '30', '--warmup_steps', '500']
 if args.mode == 'train':
     command += ['--output_dir', str(out)]
     resume = out / 'resume_latest.pth'
