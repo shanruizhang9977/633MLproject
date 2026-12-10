@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+mkdir -p logs
+exec > >(tee -a logs/setup_env.log) 2>&1
 # Use the same module stack as the compute jobs.
 module purge
 module load GCCcore/13.2.0 Python/3.11.5

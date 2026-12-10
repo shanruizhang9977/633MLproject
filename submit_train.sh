@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+mkdir -p logs
 run_args=(train --loss "${SOGCLR_LOSS:-sogclr}" --optimizer "${SOGCLR_OPTIMIZER:-adamw}" --seed "${SOGCLR_SEED:-42}")
 [[ -n ${SOGCLR_RUN_NAME:-} ]] && run_args+=(--run-name "$SOGCLR_RUN_NAME")
 [[ -n ${SOGCLR_RUN_DIR:-} ]] && run_args+=(--run-dir "$SOGCLR_RUN_DIR")
 [[ -n ${SOGCLR_LR:-} ]] && run_args+=(--lr "$SOGCLR_LR")
 [[ -n ${SOGCLR_WEIGHT_DECAY:-} ]] && run_args+=(--weight-decay "$SOGCLR_WEIGHT_DECAY")
 [[ -n ${SOGCLR_MOMENTUM:-} ]] && run_args+=(--momentum "$SOGCLR_MOMENTUM")
+[[ -n ${SOGCLR_ETA_INIT:-} ]] && run_args+=(--eta-init "$SOGCLR_ETA_INIT")
+[[ -n ${SOGCLR_BETA_U:-} ]] && run_args+=(--beta-u "$SOGCLR_BETA_U")
 [[ -n ${SOGCLR_GAMMA:-} ]] && run_args+=(--gamma "$SOGCLR_GAMMA")
 [[ -n ${SOGCLR_GAMMA_FINAL:-} ]] && run_args+=(--gamma-final "$SOGCLR_GAMMA_FINAL")
 [[ -n ${SOGCLR_GAMMA_SCHEDULE:-} ]] && run_args+=(--gamma-schedule "$SOGCLR_GAMMA_SCHEDULE")
@@ -38,6 +41,8 @@ required = {'model', 'optimizer', 'scheduler', 'scaler', 'criterion_tensors', 'n
             'rng_torch', 'rng_cuda', 'rng_numpy', 'rng_python', 'config'}
 if not isinstance(state, dict) or not required.issubset(state):
     raise SystemExit('resume_latest.pth is not a full checkpoint; inspect it before submitting')
+if state['config'].get('ita_type') in {'sogclr', 'isogclr_new'} and state.get('criterion_state_version', 1) != 2:
+    raise SystemExit('Legacy loss-state checkpoint: use a new run directory for corrected log-space training; old models remain evaluable.')
 if state['next_epoch'] >= 30:
     raise SystemExit('All 30 epochs are already complete. Submit evaluate.slurm instead.')
 print('Will resume', p, 'at epoch', state['next_epoch'] + 1)

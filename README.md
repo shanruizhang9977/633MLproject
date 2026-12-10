@@ -45,7 +45,7 @@ If external access is blocked on compute nodes this cache is required. Use the s
 ```
 sbatch train.slurm  # AdamW baseline
 squeue -u "$USER"
-tail -f sogclr_train_JOBID.log
+tail -f logs/sogclr_train_JOBID.log
 ```
 
 ## Optimizer comparison
@@ -54,8 +54,17 @@ Every loss/optimizer pair is one isolated run under `runs/`, named simply as
 `<loss>__<optimizer>` - for example, `runs/sogclr__adamw/`. Fixed settings
 (30 epochs, batch size 128, seed 42, and optimizer defaults) live in
 `run_manifest.json` and `args.json`, rather than cluttering the folder name.
-The run directory contains full checkpoint state, Slurm-captured
-training/evaluation logs, and an `evaluation/` directory. Evaluation resolves
+The run directory contains full checkpoint state and an `evaluation/` directory.
+All logs live under `logs/`: Slurm output uses `logs/sogclr_<mode>_JOBID.log`,
+and run-specific logs mirror the output path, for example
+`logs/runs/sogclr__adamw/train_log.jsonl` and
+`logs/runs/sogclr__adamw/evaluation/coco_log.txt`. Setup output is appended to
+`logs/setup_env.log`. Existing logs have been moved into the same layout.
+The tracked `logs/.gitkeep` ensures the folder exists before Slurm opens its
+output file; if removed, recreate it with `mkdir -p logs` before submitting.
+For an output directory outside the project, logs use a distinct folder under
+`logs/external/`; use the launcher's `--print-log-dir` option to print its
+location. Evaluation resolves
 and uses the same directory, so results cannot overwrite another model.
 
 The comparison set is AdamW, Adam, and SGD with Nesterov momentum 0.9. The
@@ -95,8 +104,9 @@ sbatch evaluate.slurm
 ```
 
 Evaluation loads that run's `checkpoint_30.pth` and writes final metrics to
-its `evaluation/` directory. Its Slurm-captured log is also copied into the run
-directory. Jobs access the pretrained caches above. Model and log files remain
+its `evaluation/` directory. Text metric logs go to the corresponding
+`logs/runs/<run-name>/evaluation/` directory, and captured job output goes to
+`logs/runs/<run-name>/`. Jobs access the pretrained caches above. Model and log files remain
 only as long as the storage filesystem's retention policy permits; copy
 important results to suitable long-term storage. Do not run two jobs against
 the same run directory.
@@ -105,11 +115,11 @@ The notebook also requires internet/model access and a CUDA GPU. The Grace
 validation job `20742875` completed successfully on an A100 node (`g090`): all
 datasets extracted and passed path checks, one real training batch saved full
 state, a resumed batch restored all state exactly, and a model-only checkpoint
-was rejected. See `sogclr_verify_20742875.log` for the verification record.
+was rejected. See `logs/sogclr_verify_20742875.log` for the verification record.
 Production training was submitted as job `20742883`; its log is
-`sogclr_train_20742883.log`. Evaluation job `20742924` is queued with
+`logs/sogclr_train_20742883.log`. Evaluation job `20742924` is queued with
 `afterok:20742883`, so it becomes eligible only after training succeeds.
-Its log will be `sogclr_eval_20742924.log`.
+Its log will be `logs/sogclr_eval_20742924.log`.
 
 ## Configuration installed on Grace (2026-11-29)
 
@@ -176,7 +186,7 @@ Submit or resume training with the duplicate-checking helper:
 ```bash
 bash submit_train.sh
 squeue -u "$USER"
-tail -f sogclr_train_JOBID.log
+tail -f logs/sogclr_train_JOBID.log
 ```
 
 `submit_train.sh` refuses to submit another active job for the same run
@@ -191,7 +201,8 @@ model, optimizer, scheduler, AMP scaler, all plain loss tensors, next epoch and
 Python, NumPy, Torch CPU and CUDA RNG state. An interruption may lose the active
 epoch. With no full checkpoint, training starts from epoch one. Any existing
 model-only checkpoints and their logs are moved into a dated
-`model_only_backup_*` folder before a fresh run; they are never used as full
+`model_only_backup_*` folder before a fresh run, with logs in the matching
+folder under `logs/`; they are never used as full
 training state. A malformed `resume_latest.pth` causes an error and must be
 inspected.
 
@@ -199,7 +210,7 @@ Evaluation is already queued for the current training run. To inspect it:
 
 ```bash
 squeue -j 20742883,20742924
-tail -f sogclr_eval_20742924.log  # Available once evaluation starts.
+tail -f logs/sogclr_eval_20742924.log  # Available once evaluation starts.
 ```
 
 For future runs, queue evaluation after the corresponding training job, or
@@ -209,9 +220,9 @@ submit it directly once all 30 epochs complete (check for an existing job first)
 SOGCLR_OPTIMIZER=sgd sbatch --dependency=afterok:TRAIN_JOBID evaluate.slurm
 # Or, after successful completion:
 SOGCLR_OPTIMIZER=sgd sbatch evaluate.slurm
-tail -f runs/sogclr__sgd/slurm_evaluate_JOBID.log
-cat runs/sogclr__sgd/evaluation/coco_log.txt
-cat runs/sogclr__sgd/evaluation/zeroshot_imagenet_log.txt
+tail -f logs/runs/sogclr__sgd/slurm_evaluate_JOBID.log
+cat logs/runs/sogclr__sgd/evaluation/coco_log.txt
+cat logs/runs/sogclr__sgd/evaluation/zeroshot_imagenet_log.txt
 ```
 
 Evaluation explicitly loads the selected run directory's `checkpoint_30.pth`.
@@ -221,6 +232,38 @@ directory.
 Check job completion with `sacct -j JOBID --format=JobID,State,ExitCode,Elapsed`.
 Scratch survives job termination but is not backed up or intended as archival
 storage; copy final results to long-term storage.
+
+## Corrected global contrastive loss state
+
+SogCLR and `isogclr_new` now store their exponential moving averages in log
+space and compute normalization in FP32 outside encoder autocast. This removes
+the fixed epsilon on a rescaled denominator. New full checkpoints use
+`criterion_state_version=2`; a legacy full-state checkpoint is rejected for
+corrected training. Existing model-only checkpoints remain usable for inference
+and evaluation. Keep completed historical runs and use a new run name for
+training with the corrected implementation.
+
+`isogclr_new` now honors `eta_init` and `beta_u` for its per-sample temperature
+updates. The launcher defaults remain `0.03` and `0.9`; explicit overrides are
+available as `--eta-init` / `--beta-u`, or `SOGCLR_ETA_INIT` / `SOGCLR_BETA_U` in
+the submission scripts. Historical runs actually used hard-coded `1e-5` and
+`0.5`. The larger configured step may drive temperatures to their existing
+bounds, so inspect temperature dynamics before committing to new full runs.
+Effective settings are written to `effective_loss_config.json` and the full
+checkpoint. The per-sample temperature tensors and their momentum state are
+saved and restored with the log averages.
+
+`verify.slurm` now runs numerical regressions and real training/save/resume
+checks for both SogCLR and iSogCLR, including rejection of model-only resume.
+
+Gamma schedules are supported for both `sogclr` and `isogclr_new`. The cosine
+schedule moves from `SOGCLR_GAMMA` to `SOGCLR_GAMMA_FINAL` over 30 epochs,
+including both endpoints. It changes the moving-average coefficient only;
+iSogCLR's individualized temperature updates retain their configured settings.
+Keep gamma variants separate from the completed `__logv2` baseline using
+`SOGCLR_RUN_NAME=isogclr_new__sgd__logv2`; non-default gamma or cosine settings
+automatically append their gamma values and schedule to the folder name.
+Use the same environment settings for training and its dependent evaluation.
 
 HPRC references: [batch jobs and temporary storage](https://hprc.tamu.edu/kb/User-Guides/Grace/Batch/),
 [WebProxy](https://hprc.tamu.edu/kb/Software/WebProxy/),

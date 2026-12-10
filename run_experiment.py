@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from datetime import datetime
+from iSogCLR.bimodal_exps.log_paths import log_directory
 
 root = Path(__file__).resolve().parent
 os.chdir(root)
@@ -22,6 +23,10 @@ parser.add_argument('--weight-decay', type=float, default=None,
                     help='override the optimizer-specific weight decay')
 parser.add_argument('--momentum', type=float, default=0.9,
                     help='SGD momentum (default: 0.9)')
+parser.add_argument('--eta-init', type=float, default=0.03,
+                    help='iSogCLR temperature-update step size (default: 0.03)')
+parser.add_argument('--beta-u', type=float, default=0.9,
+                    help='iSogCLR temperature-gradient averaging coefficient (default: 0.9)')
 parser.add_argument('--gamma', type=float, default=0.8,
                     help='initial SogCLR gamma (default: 0.8)')
 parser.add_argument('--gamma-final', type=float, default=0.2,
@@ -34,6 +39,8 @@ parser.add_argument('--run-dir', type=Path, default=None,
                     help='explicit run directory; use this to resume a legacy run')
 parser.add_argument('--print-run-dir', action='store_true',
                     help='print the resolved run directory and exit without changing it')
+parser.add_argument('--print-log-dir', action='store_true',
+                    help='print the resolved log directory and exit without changing it')
 args = parser.parse_args()
 
 optimizer_configs = {
@@ -44,11 +51,13 @@ optimizer_configs = {
 optimizer = optimizer_configs[args.optimizer]
 lr = args.lr if args.lr is not None else optimizer['lr']
 weight_decay = args.weight_decay if args.weight_decay is not None else optimizer['weight_decay']
+if args.eta_init < 0 or not 0.0 < args.beta_u <= 1.0:
+    parser.error('--eta-init must be nonnegative and --beta-u must be in (0, 1]')
 gamma_losses = {'sogclr', 'isogclr_new', 'onlineclr'}
 if args.gamma != 0.8 and args.loss not in gamma_losses:
     parser.error('--gamma only applies to SogCLR-family losses')
-if args.gamma_schedule != 'fixed' and args.loss != 'sogclr':
-    parser.error('--gamma-schedule cosine is currently implemented for sogclr only')
+if args.gamma_schedule != 'fixed' and args.loss not in {'sogclr', 'isogclr_new'}:
+    parser.error('--gamma-schedule cosine applies to sogclr and isogclr_new only')
 if not 0.0 < args.gamma <= 1.0 or not 0.0 < args.gamma_final <= 1.0:
     parser.error('--gamma and --gamma-final must be in (0, 1]')
 
@@ -71,8 +80,8 @@ else:
     out = root / 'runs' / run_name
 out = out.resolve()
 
-if args.print_run_dir:
-    print(out)
+if args.print_run_dir or args.print_log_dir:
+    print(log_directory(out) if args.print_log_dir else out)
     raise SystemExit(0)
 
 out.mkdir(parents=True, exist_ok=True)
@@ -83,7 +92,8 @@ command = [sys.executable, str(script),
     '--train_file', 'cc3m_train_subset.json', '--train_image_root', 'cc3m_subset_100k',
     '--init_model', '--use_amp', '--ita_type', args.loss, '--tau_init', '0.01',
     '--sogclr_gamma', str(args.gamma), '--sogclr_gamma_final', str(args.gamma_final),
-    '--sogclr_gamma_schedule', args.gamma_schedule, '--eta_init', '0.03', '--sched', 'cosine',
+    '--sogclr_gamma_schedule', args.gamma_schedule,
+    '--eta_init', str(args.eta_init), '--beta_u', str(args.beta_u), '--sched', 'cosine',
     '--no-distributed', '--epochs', '30', '--warmup_steps', '500', '--seed', str(args.seed),
     '--opt', optimizer['opt'], '--lr', str(lr), '--weight_decay', str(weight_decay)]
 if args.optimizer == 'sgd':
@@ -102,6 +112,9 @@ if args.mode == 'train':
             'gamma': args.gamma if args.loss in gamma_losses else None,
             'gamma_final': args.gamma_final if args.gamma_schedule == 'cosine' else None,
             'gamma_schedule': args.gamma_schedule,
+            'eta_init': args.eta_init if args.loss == 'isogclr_new' else None,
+            'beta_u': args.beta_u if args.loss == 'isogclr_new' else None,
+            'loss_state_version': 2 if args.loss in {'sogclr', 'isogclr_new'} else 1,
             'command': command,
         }, indent=2) + '\n')
     command += ['--output_dir', str(out)]
@@ -115,7 +128,14 @@ if args.mode == 'train':
         for path in list(out.glob('checkpoint_*.pth')) + [out / 'args.json', out / 'coco_log.txt',
                                                            out / 'train_log.jsonl']:
             if path.is_file():
-                path.rename(backup / path.name)
+                destination = log_directory(backup) / 'legacy_output' if '_log.' in path.name else backup
+                destination.mkdir(parents=True, exist_ok=True)
+                path.rename(destination / path.name)
+        for path in (log_directory(out) / 'coco_log.txt', log_directory(out) / 'train_log.jsonl'):
+            if path.is_file():
+                backup_logs = log_directory(backup)
+                backup_logs.mkdir(parents=True, exist_ok=True)
+                path.rename(backup_logs / path.name)
         print('No full checkpoint: preserved old model-only output in', backup, '; starting at epoch 1.', flush=True)
     else:
         print('No full checkpoint: starting at epoch 1.', flush=True)

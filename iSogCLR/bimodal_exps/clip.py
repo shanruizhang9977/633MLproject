@@ -35,12 +35,33 @@ from scheduler import create_scheduler
 from optim import create_optimizer
 from zeroshot_transfer.classes import CIFAR10_CLASSES, CIFAR100_CLASSES, IMAGENET_CLASSES
 from gamma_schedule import gamma_for_epoch
+from log_paths import log_directory
 
 
 from tqdm import tqdm
 
 
 WARMUP_STEP_INTERVAL = 100
+
+
+def effective_loss_config(criterion):
+    config = {'state_version': getattr(criterion, 'state_version', 1)}
+    for key in ('gamma', 'temperature', 'eta_init', 'beta_u', 'rho_I', 'rho_T',
+                'tau_min', 'tau_max', 'use_temp_net'):
+        if hasattr(criterion, key):
+            value = getattr(criterion, key)
+            config[key] = value.detach().item() if torch.is_tensor(value) else value
+    return config
+
+
+def validate_loss_resume_state(resume, criterion):
+    config = effective_loss_config(criterion)
+    if resume.get('criterion_state_version', 1) != config['state_version']:
+        raise ValueError('Loss-state version changed: legacy global-contrastive checkpoints '
+                         'cannot resume corrected log-space training. Use a new run directory; '
+                         'the old model-only checkpoint remains usable for evaluation.')
+    if config['state_version'] >= 2 and resume.get('criterion_config') != config:
+        raise ValueError('Effective loss settings do not match checkpoint')
 
 
 def train(model, data_loader, optimizer, tokenizer, epoch, max_epoch, warmup_steps, device, scheduler, grad_scaler, args):
@@ -370,6 +391,8 @@ def itm_eval(scores_i2t, scores_t2i, txt2img, img2txt):
 
 
 def main(args):
+    log_dir = log_directory(args.output_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
     if args.distributed:
         utils.init_distributed_mode(args)    
     else:
@@ -511,6 +534,7 @@ def main(args):
                     'next_epoch', 'rng_torch', 'rng_cuda', 'rng_numpy', 'rng_python', 'config'}
         if not isinstance(resume, dict) or not required.issubset(resume):
             raise ValueError("This is not a complete resume checkpoint; model-only checkpoints cannot resume.")
+        validate_loss_resume_state(resume, model_without_ddp.criterion)
         config_keys = ('ita_type', 'sogclr_gamma', 'tau_init', 'eta_init', 'epochs',
                        'batch_size_train', 'train_frac', 'train_file',
                        'image_encoder', 'text_encoder', 'embed_dim', 'image_res',
@@ -558,6 +582,11 @@ def main(args):
         print(f"Resumed checkpoint {args.resume}; starting epoch {start_epoch + 1}", flush=True)
         del resume
 
+    loss_config = effective_loss_config(model_without_ddp.criterion)
+    print('Effective loss configuration:', json.dumps(loss_config, sort_keys=True), flush=True)
+    with open(os.path.join(args.output_dir, 'effective_loss_config.json'), 'w') as f:
+        json.dump(loss_config, f, indent=2)
+        f.write('\n')
     max_epoch = args.epochs
     warmup_steps = args.warmup_steps
     print("Start training")
@@ -626,7 +655,7 @@ def main(args):
                              'epoch': epoch,
                              'data': 'coco',
                             }
-                with open(os.path.join(args.output_dir, "coco_log.txt"),"a") as f:
+                with open(log_dir / "coco_log.txt", "a") as f:
                     f.write(json.dumps(log_stats) + "\n")    
                 with open(os.path.join(args.output_dir, 'evaluation_summary.json'), 'w') as f:
                     json.dump(evaluation_summary, f, indent=2)
@@ -637,11 +666,11 @@ def main(args):
                 #              'epoch': epoch,
                 #              'data': 'flickr',
                 #             }
-                # with open(os.path.join(args.output_dir, "flickr_log.txt"),"a") as f:
+                # with open(log_dir / "flickr_log.txt", "a") as f:
                 #     f.write(json.dumps(log_stats) + "\n") 
 
                 if zeroshot_results:
-                    with open(os.path.join(args.output_dir, f"zeroshot_{args.zs_dataset}_log.txt"), "a") as f:
+                    with open(log_dir / f"zeroshot_{args.zs_dataset}_log.txt", "a") as f:
                         f.write(json.dumps(zeroshot_results) + "\n")
 
             else:
@@ -651,7 +680,7 @@ def main(args):
                              'epoch': epoch,
                              'data': 'coco',
                             }
-                with open(os.path.join(args.output_dir, 'train_log.jsonl'), 'a') as f:
+                with open(log_dir / 'train_log.jsonl', 'a') as f:
                     f.write(json.dumps(log_stats) + '\n')
                     
         if args.evaluate: 
@@ -679,6 +708,8 @@ def main(args):
                 'scheduler': lr_scheduler.state_dict(),
                 'scaler': grad_scaler.state_dict() if grad_scaler is not None else None,
                 'criterion_tensors': criterion_tensors,
+                'criterion_state_version': getattr(model_without_ddp.criterion, 'state_version', 1),
+                'criterion_config': effective_loss_config(model_without_ddp.criterion),
                 'next_epoch': epoch + 1,
                 'rng_torch': torch.get_rng_state(),
                 'rng_cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
@@ -800,8 +831,8 @@ if __name__ == '__main__':
         parser.error('--warmup_steps must be a nonnegative multiple of 100')
     if not 0.0 < args.sogclr_gamma <= 1.0 or not 0.0 < args.sogclr_gamma_final <= 1.0:
         parser.error('--sogclr_gamma and --sogclr_gamma_final must be in (0, 1]')
-    if args.sogclr_gamma_schedule != 'fixed' and args.ita_type != 'sogclr':
-        parser.error('--sogclr_gamma_schedule cosine is currently implemented for sogclr only')
+    if args.sogclr_gamma_schedule != 'fixed' and args.ita_type not in {'sogclr', 'isogclr_new'}:
+        parser.error('--sogclr_gamma_schedule cosine applies to sogclr and isogclr_new only')
     # Retain legacy scheduler units for scheduler construction, epoch offsets,
     # and compatibility checks against existing full resume checkpoints.
     args.warmup_epochs = args.warmup_steps // WARMUP_STEP_INTERVAL

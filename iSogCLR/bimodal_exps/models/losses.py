@@ -9,6 +9,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.distributed as dist
 
+from .log_normalizer import log_ema_weights
+
 
 # https://github.com/Spijkervet/SimCLR/blob/master/simclr/modules/gather.py
 class GatherLayer(torch.autograd.Function):
@@ -61,233 +63,135 @@ class CLIP_Loss(nn.Module):
 
 
 class SogCLR_Loss(nn.Module):
-    def __init__(self, N=2900000, gamma=0.1, temperature=0.07, world_size=8, bsz=128, enable_surrogate=False, surrogate_c=1.0,
-                lamda_rho=1.0, lamda_init=1.0):
-        
-        #Inputs:
-        #   N is number of samples in training set
-        
-        super(SogCLR_Loss, self).__init__()
+    state_version = 2
+
+    def __init__(self, N=2900000, gamma=0.1, temperature=0.07, world_size=8, bsz=128,
+                 enable_surrogate=False, surrogate_c=1.0, lamda_rho=1.0, lamda_init=1.0,
+                 device=None):
+        super().__init__()
+        device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
         self.world_size = world_size
-        self.s_I = torch.zeros(N).cuda()
-        self.s_T = torch.zeros(N).cuda()
-        self.b_I = torch.zeros(N).cuda()
-        self.b_T = torch.zeros(N).cuda()
+        self.log_s_I = torch.full((N,), -torch.inf, device=device)
+        self.log_s_T = torch.full((N,), -torch.inf, device=device)
         self.gamma = gamma
         self.temperature = temperature
-        self.eps = 1e-8
         self.bsz = bsz
-        self.mask_neg = (1.0 - torch.eye(bsz)).cuda()
         self.enable_surrogate = enable_surrogate
-        self.c = surrogate_c # margin parameter for the square hinge loss
+        self.c = surrogate_c
+        if temperature <= 0 or not 0.0 < gamma <= 1.0:
+            raise ValueError('temperature must be positive and gamma must be in (0, 1]')
 
     def _sqh(self, x):
-        return torch.max(torch.zeros_like(x), x + self.c) ** 2
+        return torch.clamp_min(x + self.c, 0).square()
 
     def forward(self, image_features, text_features, image_ids, text_ids, epoch, gamma=None):
-        
-        #Inputs:
-        #    image_features, text_features is l2-normalized tensor
-        #    image_features, text_features: [batch_size, emb_dim]
-        
         if self.world_size > 1:
             image_features = torch.cat(GatherLayer.apply(image_features), dim=0)
             text_features = torch.cat(GatherLayer.apply(text_features), dim=0)
-
-        # compute the logits (similarity between each image-text pair)
-        sim = torch.einsum('i d, j d -> i j', image_features, text_features)
-        diag_sim = torch.diagonal(sim)
-
-        batch_size = sim.shape[0]
-
-        # E_I(x_i)*E_T(t) - E_I(x_i)*E_T(t_i)
-        image_diffs = sim - diag_sim[:, None]
-        # E_I(x)*E_T(t_i) - E_I(x_i)*E_T(t_i)
-        text_diffs = sim - diag_sim[None, :]
-
-        if self.enable_surrogate:
-            image_diffs = self._sqh(image_diffs)
-            text_diffs = self._sqh(text_diffs)
-
-        image_diffs_d_temps = (image_diffs / self.temperature).clone().detach_()
-        text_diffs_d_temps = (text_diffs / self.temperature).clone().detach_()
-        
-        # update b
-        old_b_I = self.b_I[image_ids]
-        new_b_I = torch.max(image_diffs_d_temps, old_b_I[:, None].tile(1, batch_size))
-        self.b_I[image_ids] = torch.max(new_b_I, dim=1)[0]
-
-        old_b_T = self.b_T[text_ids]
-        new_b_T = torch.max(text_diffs_d_temps, old_b_T[None, :].tile(batch_size, 1))
-        self.b_T[text_ids] = torch.max(new_b_T, dim=0)[0]
-        
-        exp_image_diffs = torch.exp(image_diffs_d_temps - self.b_I[image_ids][:, None]) * self.mask_neg # -b to avoid exp operation overflow
-        exp_text_diffs = torch.exp(text_diffs_d_temps - self.b_T[text_ids][None, :]) * self.mask_neg
-
-        g_I = torch.sum(exp_image_diffs, dim=1, keepdim=True) / (batch_size-1)
-        g_T = torch.sum(exp_text_diffs, dim=0, keepdim=True) / (batch_size-1)
-
-        # print("g_I:", g_I.mean())
-        # print("g_T:", g_T.mean())
-
-        gamma = self.gamma if gamma is None else gamma
-        if epoch == 0:
-            s_I = g_I
-            s_T = g_T
-        else:
-            s_I = (1.0-gamma) * self.s_I[image_ids] * torch.exp(old_b_I - self.b_I[image_ids]) + gamma * g_I.squeeze()
-            s_T = (1.0-gamma) * self.s_T[text_ids] * torch.exp(old_b_T - self.b_T[text_ids]) + gamma * g_T.squeeze()
-            s_I = s_I.reshape(g_I.shape)
-            s_T = s_T.reshape(g_T.shape)
-
-        self.s_I[image_ids] = s_I.squeeze()
-        self.s_T[text_ids] = s_T.squeeze()
-        
-        weights_image = exp_image_diffs / (s_I + self.eps)
-        weights_text = exp_text_diffs / (s_T + self.eps)
-
-        if torch.any(torch.isnan(weights_image)):
-            assert 0, "weights_image has nan."
-        if torch.any(torch.isnan(weights_text)):
-            assert 0, "weights_text has nan."
-
-        image_loss = torch.sum(weights_image * image_diffs, dim=1, keepdim=True) / (batch_size-1)
-        text_loss = torch.sum(weights_text * text_diffs, dim=0, keepdim=True) / (batch_size-1)
-
-        total_loss = image_loss.mean() + text_loss.mean()
-
-        return total_loss, 0.0, 0.0
+        # Encoder AMP remains enabled outside the criterion. Similarities,
+        # exponential weights and EMA arithmetic use at least FP32 here.
+        dtype = torch.float64 if image_features.dtype == torch.float64 else torch.float32
+        with torch.autocast(device_type=image_features.device.type, enabled=False):
+            sim = image_features.to(dtype) @ text_features.to(dtype).t()
+            diag = sim.diagonal()
+            image_diffs = sim - diag[:, None]
+            text_diffs = sim - diag[None, :]
+            if self.enable_surrogate:
+                image_diffs = self._sqh(image_diffs)
+                text_diffs = self._sqh(text_diffs)
+            current_gamma = self.gamma if gamma is None else gamma
+            image_weights, _ = log_ema_weights(
+                image_diffs / self.temperature, image_ids, self.log_s_I,
+                1, current_gamma, epoch, mean=True)
+            text_weights, _ = log_ema_weights(
+                text_diffs / self.temperature, text_ids, self.log_s_T,
+                0, current_gamma, epoch, mean=True)
+            scale = sim.shape[0] - 1
+            loss = (image_weights * image_diffs).sum(1).mean() / scale
+            loss = loss + (text_weights * text_diffs).sum(0).mean() / scale
+        return loss, 0.0, 0.0
 
 
-
-# add some new features to iSogCLR
 class iSogCLR_New_Loss(nn.Module):
-    def __init__(self, N=2900000, gamma=0.8, tau_init=0.01, world_size=8, bsz=128, rho_I=8.0, rho_T=8.0,
-                       use_temp_net=True, feature_dim=256):  # use temperature network      
-        
-        #Inputs:
-        #   N is number of samples in training set
-        
-        super(iSogCLR_New_Loss, self).__init__()
+    state_version = 2
+
+    def __init__(self, N=2900000, gamma=0.8, tau_init=0.01, world_size=8, bsz=128,
+                 rho_I=8.0, rho_T=8.0, use_temp_net=True, feature_dim=256,
+                 eta_init=1e-5, beta_u=0.5, device=None):
+        super().__init__()
+        device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
+        if eta_init < 0 or not 0.0 < beta_u <= 1.0:
+            raise ValueError('eta_init must be nonnegative and beta_u must be in (0, 1]')
+        if tau_init <= 0 or not 0.0 < gamma <= 1.0:
+            raise ValueError('tau_init must be positive and gamma must be in (0, 1]')
         self.world_size = world_size
-        self.s_I = torch.zeros(N).cuda()
-        self.s_T = torch.zeros(N).cuda()
-        self.b_I = torch.zeros(N).cuda()
-        self.b_T = torch.zeros(N).cuda()
+        self.log_s_I = torch.full((N,), -torch.inf, device=device)
+        self.log_s_T = torch.full((N,), -torch.inf, device=device)
         self.gamma = gamma
-        self.eps = 1e-14
         self.bsz = bsz
-        self.mask_neg = (1.0 - torch.eye(bsz)).cuda()
-
         self.tau_min, self.tau_max = 0.005, 0.05
-
-        self.rho_I = rho_I
-        self.rho_T = rho_T
-
+        self.rho_I, self.rho_T = rho_I, rho_T
         self.use_temp_net = use_temp_net
-
-        self.eta_init = 1e-5  
-
-        if self.use_temp_net:
-            self.image_temp_gen = TempGenerator(feature_dim=feature_dim, M=256, tau_min=self.tau_min, tau_max=self.tau_max).cuda()
-            self.text_temp_gen = TempGenerator(feature_dim=feature_dim, M=256, tau_min=self.tau_min, tau_max=self.tau_max).cuda()
+        self.eta_init = eta_init
+        self.beta_u = beta_u
+        self.grad_clip = 5.0
+        if use_temp_net:
+            self.image_temp_gen = TempGenerator(feature_dim=feature_dim, M=256,
+                tau_min=self.tau_min, tau_max=self.tau_max).to(device)
+            self.text_temp_gen = TempGenerator(feature_dim=feature_dim, M=256,
+                tau_min=self.tau_min, tau_max=self.tau_max).to(device)
         else:
-            self.beta_u = 0.5
-            self.grad_clip = 5.0
-            self.tau_I = torch.ones(N).cuda() * tau_init
-            self.tau_T = torch.ones(N).cuda() * tau_init
-            self.u_I = torch.zeros(N).cuda()
-            self.u_T = torch.zeros(N).cuda()
+            self.tau_I = torch.full((N,), tau_init, device=device)
+            self.tau_T = torch.full((N,), tau_init, device=device)
+            self.u_I = torch.zeros(N, device=device)
+            self.u_T = torch.zeros(N, device=device)
 
-
-    def forward(self, image_features, text_features, image_ids, text_ids, epoch, max_epoch):
-        
-        #Inputs:
-        #    image_features, text_features is l2-normalized tensor
-        #    image_features, text_features: [batch_size, emb_dim]
-        
+    def forward(self, image_features, text_features, image_ids, text_ids, epoch, max_epoch, gamma=None):
         if self.world_size > 1:
             image_features = torch.cat(GatherLayer.apply(image_features), dim=0)
             text_features = torch.cat(GatherLayer.apply(text_features), dim=0)
-
-        # compute the logits (similarity between each image-text pair)
-        sim = torch.einsum('i d, j d -> i j', image_features, text_features)
-        diag_sim = torch.diagonal(sim)
-
-        batch_size = sim.shape[0]
-
-        # generate temperatures
-        if self.use_temp_net:
-            tau_image = self.image_temp_gen(image_features.detach())
-            tau_text = self.text_temp_gen(text_features.detach())
-        else:
-            tau_image = self.tau_I[image_ids]
-            tau_text = self.tau_T[text_ids]
-
-        # E_I(x_i)*E_T(t) - E_I(x_i)*E_T(t_i)
-        image_diffs = sim - diag_sim[:, None]
-        # E_I(x)*E_T(t_i) - E_I(x_i)*E_T(t_i)
-        text_diffs = sim - diag_sim[None, :]
-
-        image_diffs_d_temps = (image_diffs / tau_image[:, None]).detach()
-        text_diffs_d_temps = (text_diffs / tau_text[None, :]).detach()
-
-        # update b
-        old_b_I = self.b_I[image_ids]
-        new_b_I = torch.max(image_diffs_d_temps, old_b_I[:, None].tile(1, batch_size))
-        self.b_I[image_ids] = torch.max(new_b_I, dim=1)[0]
-
-        old_b_T = self.b_T[text_ids]
-        new_b_T = torch.max(text_diffs_d_temps, old_b_T[None, :].tile(batch_size, 1))
-        self.b_T[text_ids] = torch.max(new_b_T, dim=0)[0]
-
-        exp_image_diffs = torch.exp(image_diffs_d_temps - self.b_I[image_ids][:, None]) * self.mask_neg # -b to avoid exp operation overflow
-        exp_text_diffs = torch.exp(text_diffs_d_temps - self.b_T[text_ids][None, :]) * self.mask_neg
-
-        g_I = torch.sum(exp_image_diffs, dim=1, keepdim=True)
-        g_T = torch.sum(exp_text_diffs, dim=0, keepdim=True)
-
-        if epoch == 0:
-            s_I = g_I
-            s_T = g_T
-        else:
-            s_I = (1.0-self.gamma) * self.s_I[image_ids] * torch.exp(old_b_I - self.b_I[image_ids]) + self.gamma * g_I.squeeze()
-            s_T = (1.0-self.gamma) * self.s_T[text_ids] * torch.exp(old_b_T - self.b_T[text_ids]) + self.gamma * g_T.squeeze()
-            s_I = s_I.reshape(g_I.shape)
-            s_T = s_T.reshape(g_T.shape)
-
-        self.s_I[image_ids] = s_I.squeeze()
-        self.s_T[text_ids] = s_T.squeeze()
-
-        s_I = s_I.clamp(min=self.eps)
-        s_T = s_T.clamp(min=self.eps)
-
-        weights_image = exp_image_diffs / s_I
-        weights_text = exp_text_diffs / s_T
-
-        image_loss = torch.sum(weights_image * image_diffs, dim=1, keepdim=True)
-        text_loss = torch.sum(weights_text * text_diffs, dim=0, keepdim=True)
-
-        total_loss = image_loss.mean() + text_loss.mean()
- 
-        temp_weight_image = torch.log(s_I / (batch_size-1)) + self.b_I[image_ids][:, None] + self.rho_I - torch.sum(weights_image * image_diffs_d_temps, dim=1, keepdim=True)
-        temp_weight_text = torch.log(s_T / (batch_size-1)) + self.b_T[text_ids][None, :] + self.rho_T - torch.sum(weights_text * text_diffs_d_temps, dim=0, keepdim=True)
-
-        if self.use_temp_net:
-            temp_image_loss = torch.mean(temp_weight_image * tau_image[:, None])
-            temp_text_loss = torch.mean(temp_weight_text * tau_text[None, :])
-
-            total_loss += temp_image_loss + temp_text_loss
-
-        else:
-            self.u_I[image_ids] = (1.0-self.beta_u) * self.u_I[image_ids] + self.beta_u * temp_weight_image.squeeze().clamp_(min=-self.grad_clip, max=self.grad_clip)
-            self.u_T[text_ids] = (1.0-self.beta_u) * self.u_T[text_ids] + self.beta_u * temp_weight_text.squeeze().clamp_(min=-self.grad_clip, max=self.grad_clip)
-
-            self.tau_I[image_ids] = (tau_image - self.eta_init * self.u_I[image_ids]).clamp_(min=self.tau_min, max=self.tau_max)
-            self.tau_T[text_ids] = (tau_text - self.eta_init * self.u_T[text_ids]).clamp_(min=self.tau_min, max=self.tau_max)
-
-        return total_loss, tau_image.mean().item(), tau_text.mean().item(), self.eta_init,  \
-                temp_weight_image.mean().item(), temp_weight_text.mean().item(), temp_weight_image.max().item(), temp_weight_image.min().item()
+        dtype = torch.float64 if image_features.dtype == torch.float64 else torch.float32
+        with torch.autocast(device_type=image_features.device.type, enabled=False):
+            image_features = image_features.to(dtype)
+            text_features = text_features.to(dtype)
+            sim = image_features @ text_features.t()
+            diag = sim.diagonal()
+            if self.use_temp_net:
+                tau_image = self.image_temp_gen(image_features.detach())
+                tau_text = self.text_temp_gen(text_features.detach())
+            else:
+                tau_image = self.tau_I[image_ids].to(dtype)
+                tau_text = self.tau_T[text_ids].to(dtype)
+            image_diffs = sim - diag[:, None]
+            text_diffs = sim - diag[None, :]
+            image_logits = image_diffs / tau_image[:, None]
+            text_logits = text_diffs / tau_text[None, :]
+            current_gamma = self.gamma if gamma is None else gamma
+            weights_image, log_s_I = log_ema_weights(
+                image_logits, image_ids, self.log_s_I, 1, current_gamma, epoch, mean=False)
+            weights_text, log_s_T = log_ema_weights(
+                text_logits, text_ids, self.log_s_T, 0, current_gamma, epoch, mean=False)
+            total_loss = (weights_image * image_diffs).sum(1).mean()
+            total_loss = total_loss + (weights_text * text_diffs).sum(0).mean()
+            log_count = math.log(sim.shape[0] - 1)
+            temp_weight_image = (log_s_I[:, None] - log_count + self.rho_I
+                - (weights_image * image_logits.detach()).sum(1, keepdim=True))
+            temp_weight_text = (log_s_T[None, :] - log_count + self.rho_T
+                - (weights_text * text_logits.detach()).sum(0, keepdim=True))
+            if self.use_temp_net:
+                total_loss = total_loss + (temp_weight_image * tau_image[:, None]).mean()
+                total_loss = total_loss + (temp_weight_text * tau_text[None, :]).mean()
+            else:
+                with torch.no_grad():
+                    self.u_I[image_ids] = ((1 - self.beta_u) * self.u_I[image_ids]
+                        + self.beta_u * temp_weight_image.squeeze(1).clamp(-self.grad_clip, self.grad_clip)).to(self.u_I.dtype)
+                    self.u_T[text_ids] = ((1 - self.beta_u) * self.u_T[text_ids]
+                        + self.beta_u * temp_weight_text.squeeze(0).clamp(-self.grad_clip, self.grad_clip)).to(self.u_T.dtype)
+                    self.tau_I[image_ids] = (tau_image - self.eta_init * self.u_I[image_ids]).clamp(self.tau_min, self.tau_max).to(self.tau_I.dtype)
+                    self.tau_T[text_ids] = (tau_text - self.eta_init * self.u_T[text_ids]).clamp(self.tau_min, self.tau_max).to(self.tau_T.dtype)
+        return (total_loss, tau_image.mean().item(), tau_text.mean().item(), self.eta_init,
+                temp_weight_image.mean().item(), temp_weight_text.mean().item(),
+                temp_weight_image.max().item(), temp_weight_image.min().item())
 
 
 

@@ -8,13 +8,14 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=48G
 #SBATCH --time=00:45:00
-#SBATCH --output=sogclr_verify_%j.log
+#SBATCH --output=logs/sogclr_verify_%j.log
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
 source ./grace_env.sh
 module load WebProxy
 export HF_HUB_DISABLE_XET=1
 python -m pip check
+SOGCLR_TEST_DEVICE=cuda python -m unittest discover -s iSogCLR/bimodal_exps -p 'test_log_contrastive.py' -v
 python prefetch_models.py
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
@@ -27,5 +28,8 @@ python prepare_data.py --data-root "$SOGCLR_DATA_ROOT"
 python verify_resume.py fresh
 python verify_resume.py resume
 python verify_resume.py reject-model-only
+python verify_resume.py fresh --loss isogclr_new
+python verify_resume.py resume --loss isogclr_new
+python verify_resume.py reject-model-only --loss isogclr_new
 printf 'GPU, dataset and full-resume validation passed on %s\n' "$(hostname)" > validation/READY
 echo 'VERIFICATION COMPLETE'

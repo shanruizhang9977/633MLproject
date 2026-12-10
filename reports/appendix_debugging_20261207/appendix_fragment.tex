@@ -1,0 +1,271 @@
+% Requires booktabs, graphicx, amsmath, amssymb, hyperref, float.
+\section{Implementation corrections and controlled optimizer experiments}
+\label{app:debugging-controls}
+Scope. This appendix reports results measured from this project's own completed checkpoints. The primary updated comparison contains six corrected SogCLR/iSogCLR runs and two selected CLIP controls: the best tested Adam weight decay and the best tested SGD learning rate under the course score. The other two tested CLIP controls are also reported, so the selection is transparent. Original runs are retained as historical references; no numerical result below is copied from a specification or an external paper.
+
+\subsection{Experimental protocol and interpretation}
+All models used a ResNet-50 image encoder, DistilBERT-base-uncased text encoder, and 256-dimensional linear projection heads. The encoders were initialized from pretrained caches and then fine-tuned on 100,000 CC3M image--text pairs. Each run used 30 epochs, batch size 128, seed 42, mixed-precision encoder training, and one NVIDIA A100 PCIe GPU with 40 GB memory. The data loader dropped the last partial batch, giving 781 attempted updates per epoch. Warmup lasted 500 batches at the inherited 100-batch scheduler cadence, followed by cosine decay. Full validation ran once after training; model weights were saved to checkpoint\_30.pth and full interruption-recovery state was saved every epoch.
+
+The original Adam/AdamW settings were peak learning rate 0.0002 and weight-decay coefficient 0.02. SGD used peak learning rate 0.03, weight decay 0.0001, and Nesterov momentum 0.9. CLIP and SogCLR used fixed temperature 0.01. SogCLR-family normalization used fixed \ensuremath{\gamma} = 0.8; no gamma novelty experiment is included. The CLIP controls changed only the named learning-rate or weight-decay parameter. The cosine-schedule form, warmup count, architecture, augmentation, seed, temperature, epochs, and data remained fixed. Gradient-norm clipping was not applied in either the original or updated experiments, although the inherited argument parser contained a max\_norm option.
+
+Evaluation used the supplied MS-COCO subset of 5,000 images and 25,009 captions, and ImageNet validation with 50,000 images in 1,000 classes. The course score is the arithmetic mean of image-to-text Recall@1, text-to-image Recall@1, and ImageNet text-classifier Top-1, all expressed as percentages:
+
+\begin{align*}
+S = \frac{R_{I\to T}@1 + R_{T\to I}@1 + A_{\mathrm{IN}}@1}{3}.
+\end{align*}
+Random ranking has expected COCO Recall@1 of approximately 0.02\% in each direction, while uniform ImageNet guessing has expected Top-1 of 0.10\%; the corresponding expected course score is approximately 0.0467. This supplies a meaningful reference for the very small scores. Numerical values in the tables are rounded; the companion CSV retains full precision.
+
+The term CLIP refers here to the project's symmetric image--text contrastive-loss implementation, not an OpenAI-released jointly pretrained checkpoint [1]. The installed timm configuration resolves the visual initializer to resnet50.a1\_in1k, whose weights were trained on ImageNet-1k [6]. Thus ImageNet ``zero-shot'' describes the final prompt-based classifier without an ImageNet-trained classification head during the CC3M experiment; it does not mean that the visual backbone had never received ImageNet supervision. Absolute accuracies should be interpreted within this course protocol.
+
+\subsection{Updated quantitative results}
+\begin{table}[htbp]
+\centering\small
+\caption{Primary updated comparison: six corrected runs and two selected CLIP controls. All metric values are percentages; course scores are their prescribed mean.}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrrrr}
+\toprule
+ID & Model / optimizer & COCO I\ensuremath{\to}T R@1 & COCO T\ensuremath{\to}I R@1 & ImageNet Top-1 & Course score \\
+\midrule
+S1 & SogCLR / Adam & 0.020 & 0.020 & 0.100 & 0.0467 \\
+S2 & SogCLR / AdamW & 14.160 & 10.408 & 26.512 & 17.0268 \\
+S3 & SogCLR / SGD & 16.280 & 10.300 & 26.188 & 17.5894 \\
+I1 & iSogCLR / Adam & 0.560 & 0.344 & 0.682 & 0.5286 \\
+I2 & iSogCLR / AdamW & 13.280 & 9.752 & 27.670 & 16.9008 \\
+I3 & iSogCLR / SGD & 17.300 & 9.884 & 26.310 & 17.8315 \\
+C1 & CLIP / Adam (selected control) & 12.040 & 9.485 & 21.906 & 14.4769 \\
+C2 & CLIP / SGD (selected control) & 12.720 & 8.909 & 17.518 & 13.0489 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+The highest observed course score was 17.8315 for corrected iSogCLR + SGD (I3), followed by 17.5894 for corrected SogCLR + SGD (S3). Their gap is 0.2420 percentage points. This is a ranking of the measured seed-42 runs, not a statistical claim of superiority. Corrected iSogCLR + AdamW (I2) obtained the strongest ImageNet Top-1, 27.670\%, whereas iSogCLR + SGD obtained the strongest image-to-text Recall@1, 17.300\%. Corrected SogCLR + AdamW obtained the strongest text-to-image Recall@1 among the eight primary updated models, 10.408\%.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Complete COCO retrieval metrics. C3 and C4 are the additional, non-selected controls reported for completeness.}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrrrrr}
+\toprule
+ID & I\ensuremath{\to}T R@1 & I\ensuremath{\to}T R@5 & I\ensuremath{\to}T R@10 & T\ensuremath{\to}I R@1 & T\ensuremath{\to}I R@5 & T\ensuremath{\to}I R@10 \\
+\midrule
+S1 & 0.020 & 0.040 & 0.080 & 0.020 & 0.100 & 0.200 \\
+S2 & 14.160 & 33.420 & 44.780 & 10.408 & 27.178 & 37.918 \\
+S3 & 16.280 & 37.620 & 49.960 & 10.300 & 27.466 & 37.946 \\
+I1 & 0.560 & 2.080 & 3.620 & 0.344 & 1.595 & 2.931 \\
+I2 & 13.280 & 31.820 & 43.520 & 9.752 & 25.047 & 35.239 \\
+I3 & 17.300 & 38.640 & 50.400 & 9.884 & 25.159 & 35.927 \\
+C1 & 12.040 & 32.360 & 44.180 & 9.485 & 25.303 & 35.979 \\
+C2 & 12.720 & 32.620 & 45.300 & 8.909 & 25.439 & 36.383 \\
+C3 & 11.140 & 28.940 & 40.960 & 8.213 & 23.272 & 33.172 \\
+C4 & 11.260 & 29.480 & 41.100 & 6.977 & 21.196 & 31.649 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+\begin{table}[htbp]
+\centering\small
+\caption{Complete ImageNet zero-shot classifier metrics and course scores for the eight primary models and two supporting controls.}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrrrr}
+\toprule
+ID & Top-1 & Top-3 & Top-5 & Top-10 & Course score \\
+\midrule
+S1 & 0.100 & 0.300 & 0.500 & 1.000 & 0.0467 \\
+S2 & 26.512 & 39.716 & 45.520 & 52.430 & 17.0268 \\
+S3 & 26.188 & 40.084 & 46.404 & 54.212 & 17.5894 \\
+I1 & 0.682 & 1.790 & 2.840 & 4.852 & 0.5286 \\
+I2 & 27.670 & 42.130 & 48.414 & 55.532 & 16.9008 \\
+I3 & 26.310 & 40.850 & 47.430 & 55.162 & 17.8315 \\
+C1 & 21.906 & 34.590 & 40.308 & 47.836 & 14.4769 \\
+C2 & 17.518 & 29.824 & 36.364 & 45.372 & 13.0489 \\
+C3 & 17.054 & 28.760 & 34.202 & 41.898 & 12.1357 \\
+C4 & 17.676 & 30.648 & 37.398 & 46.632 & 11.9712 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+\begin{table}[htbp]
+\centering\small
+\caption{Original-to-v2 differences. Changes are percentage points, not relative percent changes.}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrrrrr}
+\toprule
+ID & Original score & V2 score & \ensuremath{\Delta} score & \ensuremath{\Delta} I\ensuremath{\to}T R@1 & \ensuremath{\Delta} T\ensuremath{\to}I R@1 & \ensuremath{\Delta} IN Top-1 \\
+\midrule
+S1 & 0.1580 & 0.0467 & -0.1113 & -0.120 & -0.076 & -0.138 \\
+S2 & 16.3388 & 17.0268 & +0.6880 & +0.200 & +0.344 & +1.520 \\
+S3 & 16.7195 & 17.5894 & +0.8700 & +1.160 & +0.252 & +1.198 \\
+I1 & 0.0880 & 0.5286 & +0.4406 & +0.520 & +0.292 & +0.510 \\
+I2 & 17.1180 & 16.9008 & -0.2172 & -0.440 & -1.032 & +0.820 \\
+I3 & 17.4994 & 17.8315 & +0.3320 & +1.200 & -0.368 & +0.164 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/v2_before_after.pdf}
+\caption{Course scores before and after the implementation correction. The same seed and stated training design were used. SogCLR v2 changes the numerical implementation; iSogCLR v2 additionally changes the effective temperature-update parameters. No error bars are drawn because each setting has one training seed.}
+\end{figure}
+The numerical correction improved SogCLR + AdamW by 0.6880 points and SogCLR + SGD by 0.8700 points, but SogCLR + Adam fell from 0.1580 to the chance-level 0.0467. The correction therefore did not generally rescue Adam. For iSogCLR, Adam improved by 0.4406 points but remained poor, AdamW fell by 0.2172, and SGD improved by 0.3320. The AdamW trade-off is informative: ImageNet Top-1 rose by 0.820 points while image-to-text and text-to-image R@1 fell by 0.440 and 1.032 points, respectively. The combined score can conceal such task-specific changes.
+
+\subsection{Numerical defect: a fixed epsilon on a rescaled state}
+SogCLR estimates normalization over negative examples through a per-sample exponential moving average [2]. In the historical project implementation, negative exponentials were shifted by a stored maximum b to avoid overflow. Let \ensuremath{\ell} denote a temperature-scaled negative similarity difference and let s be the corresponding shifted moving average. The implemented weight was exp(\ensuremath{\ell} - b)/(s + \ensuremath{\epsilon}), whereas the normalization without the artificial floor is exp(\ensuremath{\ell} - b)/s. Their ratio is:
+
+\begin{align*}
+\frac{w_{\epsilon}}{w_0}=\frac{s}{s+\epsilon}.
+\end{align*}
+A shift in b and the compensating rescaling of s should not change the represented estimator. Adding a fixed epsilon in the shifted coordinates breaks that property: s can become far smaller than epsilon even when the underlying unshifted normalizer is legitimate. The iSogCLR variant used a hard floor max(s, \ensuremath{\epsilon}), with attenuation factor s/max(s, \ensuremath{\epsilon}), leading to the same scale dependence. This is a defect in this project's numerical realization, not a claimed flaw in the SogCLR or iSogCLR objectives.
+
+Checkpoint inspection of the original SogCLR + AdamW run found 77.49\% of image-side and 79.25\% of text-side normalization states below the historical epsilon of 10\ensuremath{^{-8}}. A controlled feature-level FP64 probe on one fixed real batch compared the implemented floor with a negligible diagnostic floor while keeping the other inputs fixed. The gradient-norm ratios were 0.415 for SogCLR + AdamW, 0.834 for SogCLR + SGD, and 0.949 for iSogCLR + AdamW. The 0.415 ratio is a 58.5\% reduction in the norm of that batch's gradient; it is not a claim that every gradient coordinate or every training batch was reduced by the same amount. A separate equivalent-rescaling stress test also reproduced the failure.
+
+The corrected implementation stores the moving average directly in log space, masks positive-pair diagonal entries before reduction, and uses logsumexp/logaddexp instead of shifted exponentials plus an absolute denominator epsilon [5]. For mean normalization, one direction can be written as:
+
+\begin{align*}
+\log g_t=\operatorname{logsumexp}_{j\ne i}(\ell_{ij})-\log(B-1), \\ \log s_t=\operatorname{logaddexp}\!\left(\log(1-\gamma)+\log s_{t-1},\;\log\gamma+\log g_t\right), \\ w_{ij}=\exp\!\left(\ell_{ij}-\log s_t\right).
+\end{align*}
+The iSogCLR sum-normalization form omits the -log(B-1) term in log g. The inherited first-epoch initialization rule is preserved. Similarities, normalization, and moving-average arithmetic use at least FP32 outside encoder autocast. Eleven regression tests passed on CPU and GPU, including independent FP64 value/gradient references, extreme negative logits, equivalent log-scale shifts, parameter wiring, and loss-state restoration. A separate real-GPU test saved and restored model, optimizer, scheduler, AMP scaler, normalization states, per-sample temperatures, momentum, and RNG state exactly. Legacy full training states are rejected for the new loss-state version; model-only checkpoints remain loadable.
+
+The SogCLR before/after comparison estimates the effect of this numerical-fix bundle, including FP32 loss arithmetic. It is not an isolated epsilon-only experiment. Its gains for AdamW and SGD are consistent with recovering useful gradient contributions, but one run per setting cannot prove a universal gain. The continued failure of SogCLR + Adam shows that fixing normalization is insufficient when the optimization trajectory reaches a poor solution.
+
+\subsection{iSogCLR temperature dynamics and the configuration correction}
+Individualized temperatures were already updated in the original active iSogCLR path [3]. The configuration error was that the launcher recorded eta\_init = 0.03 and beta\_u = 0.9 while the criterion silently used eta\_init = 10\ensuremath{^{-5}} and beta\_u = 0.5. The corrected implementation forwards and records the requested values. Thus v2 applies a temperature step size 3,000 times larger than the historical effective value, together with a different gradient-averaging coefficient. These changes are confounded with the normalization correction in the current iSogCLR before/after comparison.
+
+\begin{align*}
+u_i\leftarrow(1-\beta_u)u_i+\beta_u\operatorname{clip}(G_{\tau_i},-5,5), \\ \tau_i\leftarrow\operatorname{clip}(\tau_i-\eta_{\tau}u_i,\;0.005,\;0.05).
+\end{align*}
+Here \ensuremath{\beta}\_u weights the new temperature-gradient observation; it is distinct from SGD's Nesterov momentum coefficient. The active implementation maintains separate image-side and text-side temperatures and momentum for each training identity. Final checkpoint statistics below cover the 100,000 used identities per modality, rather than the unused capacity of the preallocated arrays.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Final v2 per-sample temperature distributions. Bound columns give the percentage of training identities at \ensuremath{\tau} = 0.005 or \ensuremath{\tau} = 0.05.}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrrrr}
+\toprule
+ID & Modality & Mean \ensuremath{\tau} & Std. dev. & At lower bound (\%) & At upper bound (\%) \\
+\midrule
+I1 & Image & 0.005000 & 0.000000 & 100.00 & 0.00 \\
+I1 & Text & 0.005000 & 0.000000 & 100.00 & 0.00 \\
+I2 & Image & 0.021990 & 0.021253 & 58.83 & 33.95 \\
+I2 & Text & 0.021470 & 0.021104 & 59.91 & 32.79 \\
+I3 & Image & 0.014210 & 0.017250 & 74.90 & 15.61 \\
+I3 & Text & 0.013658 & 0.016884 & 76.49 & 14.74 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+The stronger v2 runs have nonzero temperature variance, establishing that the implemented mechanism is individualized rather than a hidden fixed scalar. For example, image-side \ensuremath{\tau} has standard deviation 0.021253 for AdamW and 0.017250 for SGD. These distributions are nevertheless strongly concentrated at the boundaries: AdamW has 58.83\% of image temperatures at the lower bound and 33.95\% at the upper bound; SGD has 74.90\% and 15.61\%, respectively. By contrast, the v2 Adam run places all image and text temperatures at the lower bound. The original effective small-step runs had much narrower temperature distributions and no samples at either bound in the inspected final states.
+
+The first-step boundary behavior follows analytically from the configured values. On a freshly initialized current-batch normalizer, the temperature gradient is \ensuremath{\rho} - KL(q || U), where q is the negative-sample distribution and U is uniform over B-1 negatives. Since KL(q || U) \ensuremath{\leq} log(B-1), setting \ensuremath{\rho} = 8 and B = 128 gives a strictly positive lower bound:
+
+\begin{align*}
+G_{\tau_i}\geq 8-\log(127)\approx 3.156, \\ \eta_{\tau}\beta_u\operatorname{clip}(G_{\tau_i},-5,5)\geq 0.03\times0.9\times3.156\approx0.0852.
+\end{align*}
+Even after clipping the gradient to [-5, 5], this minimum proposed decrement is larger than the 0.005 distance from the initial temperature 0.01 to its lower bound. Thus every sample processed under the first-epoch current-batch initialization rule reaches the lower bound on its first update. Later moving-average history can change the sign and magnitude of the gradient and permit upward updates. This explains why a large step can create boundary-heavy temperatures without implying that the update code is disabled. It also motivates the hypothesis that more aggressive temperature motion contributes to the mixed retrieval/transfer results. Boundary occupancy alone does not prove harmful instability or establish causality: it can also be a consequence of collapsed representations. An isolated temperature-step/averaging ablation is still needed.
+
+\subsection{Controlled CLIP experiments: separating optimizer settings from implementation defects}
+Each CLIP control was trained afresh from the common pretrained initialization, with one parameter changed relative to its original baseline. Original baseline checkpoints were retained as evaluation references; they were not used to initialize the controls. The CLIP loss and training-loop ASTs matched the historical baseline implementation; the global-contrastive loss changes are inactive for CLIP. Adam's learning rate remained 0.0002 while weight decay was reduced from 0.02 to 0.0001 or 0.000001. SGD's weight-decay coefficient remained 0.0001 while peak learning rate was reduced from 0.03 to 0.003 or 0.0003. Four controls were trained and evaluated; C1 and C2 are the best observed course-score settings within those small grids.
+
+\begin{table}[htbp]
+\centering\small
+\caption{CLIP controls and original references. ``Final loss'' is the last epoch's mean CLIP cross-entropy. AdamW is a contextual reference, not an additional control run.}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrrr}
+\toprule
+Run & Learning rate & Weight decay & Final loss & Course score \\
+\midrule
+Original ADAM & 0.0002 & 0.02 & 0.539 & 3.8916 \\
+C1 & 0.0002 & 0.000001 & 0.039 & 14.4769 \\
+C3 & 0.0002 & 0.0001 & 0.046 & 12.1357 \\
+Original SGD & 0.03 & 0.0001 & 4.852 & 0.0540 \\
+C2 & 0.003 & 0.0001 & 0.208 & 13.0489 \\
+C4 & 0.0003 & 0.0001 & 0.982 & 11.9712 \\
+Original ADAMW & 0.0002 & 0.02 & 0.039 & 14.3435 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/clip_control_scores.pdf}
+\caption{One-factor CLIP controls. Gray diamonds denote the original baselines and blue circles the new controls. The connected points visualize the tested settings, not a fitted response curve or an estimate of the optimum. All runs use seed 42.}
+\end{figure}
+For Adam, reducing the weight-decay coefficient from 0.02 to 0.0001 raised the course score from 3.8916 to 12.1357; reducing it to 0.000001 raised the score to 14.4769, an absolute gain of 10.5852 points. The latter slightly exceeds the original AdamW score of 14.3435 by 0.1333 points, which is too small to treat as a reliable optimizer ranking without repetitions. The intervention supplies strong evidence that the original Adam setting was over-regularized for this CLIP experiment; it does not imply that every Adam failure in another loss family has the same cause.
+
+The implementation uses coupled L2 regularization in Adam, so the decay term is added to the gradient before adaptive-moment accumulation. AdamW instead applies decay separately from those moments [4]. Equal numerical coefficients therefore do not impose equivalent regularization. Where the task gradient is small, the L2 term can strongly influence the adaptive update. Selected final parameter norms provide a consistent measured signature of shrinkage:
+
+\begin{table}[htbp]
+\centering\small
+\caption{Frobenius norms of selected final parameter matrices. Shapes are identical across these runs. These are parameter norms, not normalized feature norms or direct measurements of gradient dominance.}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrr}
+\toprule
+Run & Text embedding matrix & Text projection & Vision projection \\
+\midrule
+CLIP Adam, original WD 0.02 & 4.4116 & 1.4466 & 1.9442 \\
+CLIP Adam, WD 0.0001 & 67.5746 & 10.5914 & 12.7502 \\
+CLIP Adam, WD 0.000001 & 180.7261 & 11.3134 & 13.7388 \\
+CLIP AdamW, original & 284.2844 & 10.8811 & 13.3001 \\
+SogCLR Adam, original & 0.2958 & 0.1020 & 0.0772 \\
+SogCLR Adam, v2 & 0.0042 & 0.0247 & 0.0086 \\
+iSogCLR Adam, v2 & 0.2897 & 0.1244 & 0.0836 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+The CLIP text-embedding matrix norm increases from 4.412 at weight decay 0.02 to 67.575 at 0.0001 and 180.726 at 0.000001, alongside the score recovery. The AdamW reference is 284.284. This ordered association supports the over-regularization mechanism. A norm alone is insufficient evidence of feature collapse: uniformly rescaling a projection matrix can leave its normalized features unchanged, and final norms do not measure gradient dominance throughout training. Here the interpretation rests on the controlled score recovery together with the shrinkage signature. SogCLR + Adam v2 remains severely contracted, with text-embedding norm 0.004187; lowering its weight decay has not yet been tested, so transferring the CLIP explanation to that run remains a hypothesis.
+
+For SGD, reducing peak learning rate from 0.03 to 0.003 raised the course score from 0.0540 to 13.0489, a gain of 12.9949 points. Reducing it further to 0.0003 gave 11.9712. The original final cross-entropy, 4.852, is approximately log(128), as expected for uniform batch predictions. The earlier full-COCO feature audit measured essentially constant original text embeddings, with mean pairwise cosine approximately 1 and mean feature variance approximately 1.9 \ensuremath{\times} 10\ensuremath{^{-16}}. The lower-rate controls finish with cross-entropies 0.208 and 0.982, respectively, providing direct evidence of successful fitting in settings that avoided the original uninformative trajectory.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/clip_training_curves.pdf}
+\caption{Recorded CLIP training cross-entropies under the controlled interventions. The dotted reference is log(128). Losses are comparable within CLIP; SogCLR-family surrogate losses are not on the same scale and are intentionally omitted. Epoch losses are recorded to three decimal places.}
+\end{figure}
+At fixed CLIP temperature 0.01, similarity gradients include an inverse-temperature factor of 100; a peak learning rate 0.03 with Nesterov momentum can therefore produce large parameter updates. The controls strongly support an unsuitable learning-rate setting as the practical cause of the original CLIP + SGD failure. They do not isolate every component of the mechanism: with SGD, lowering learning rate also lowers the cumulative effect of its coupled weight-decay update even when the coefficient is held fixed. Furthermore, the 0.0003 control has slightly higher ImageNet Top-1 than the 0.003 control but lower retrieval and course score. Its higher final training loss is consistent with slower optimization over the fixed 30-epoch budget, rather than evidence that smaller rates are universally better.
+
+Near-zero SogCLR-family surrogate loss should not be interpreted as successful learning. When embeddings become identical, positive and negative similarities coincide, their differences can vanish, and the reported weighted-difference surrogate can approach zero despite chance-level retrieval. Similarly, the uniform-prediction CLIP solution has cross-entropy log(B) and can have cancelling feature gradients when the compared features are identical. This explains why finite loss, a completed job, or a small surrogate objective is insufficient evidence of a useful representation.
+
+\subsection{Evidence strength, remaining uncertainty, and reporting limits}
+Established in this experiment. The stored scores are measurements from actual completed runs, and all ten updated training/evaluation pairs completed with exit code 0:0. Configuration checks confirmed 30 epochs, batch size 128, seed 42, matching final checkpoints, and the intended single-factor CLIP interventions. The original audit checked dataset identities, COCO caption ownership, ImageNet class order, strict model loading, full-state checkpoint consistency, independent metric oracles, and 4,590 historical learning-rate log observations. The numerical floor defect and the historical iSogCLR parameter-wiring mismatch were reproduced directly. The CLIP controls show large setting-dependent recoveries.
+
+Supported but not fully isolated. The epsilon mechanism is mathematically and numerically demonstrated, while its exact contribution to each final-score change is not isolated from the FP32 numerical refactor. The current iSogCLR comparison combines this refactor with eta/beta changes. Large boundary occupancy is measured; the claim that it caused the AdamW retrieval reduction is a hypothesis. The remaining Adam failures in SogCLR/iSogCLR may involve excessive coupled regularization and collapsed trajectories, but no weight-decay control was run for those loss families. The present evidence does not exclude additional failure mechanisms.
+
+Statistical and selection limits. Each setting has one training seed, so no training-seed variance, confidence interval, or significance test is available. C1 and C2 were selected using the same validation course score that is reported, after testing two settings for each optimizer. Their scores can therefore be optimistic as final generalization estimates; an independent held-out evaluation or nested selection protocol would be needed for an unbiased post-selection estimate. Comparing a selected control with an untuned default AdamW reference does not establish intrinsic optimizer superiority. The 0.2420-point gap between the two best corrected models is descriptive only.
+
+Protocol limits. The ImageNet-supervised visual initializer limits comparison with strictly label-unseen zero-shot learning. The project's COCO and ImageNet pipelines use different normalization constants, an inherited choice; an earlier balanced 5,000-image sensitivity probe changed the stronger models' ImageNet Top-1 by at most approximately 0.1 percentage point when normalization was matched. A minor class-name typo was also retained for comparability. These details should be disclosed when comparing with external benchmarks. This appendix documents the active project paths and observed runs; it is not a proof that every inactive option or distributed code path is error-free.
+
+The most informative next experiments would repeat selected configurations across seeds, lower weight decay for the failing SogCLR-family Adam runs, and separate iSogCLR's normalization, temperature step size, and averaging coefficient through one-factor bridge runs or a factorial design. No such additional experiments are claimed here. The defensible conclusion is that implementation fidelity and optimizer-specific parameter choices both materially affect this study: numerical corrections improve several configurations, and the CLIP controls demonstrate that poor default settings can create misleading optimizer rankings.
+
+\subsection{Reproducibility and result provenance}
+Original results remain under runs/<loss>\_\_<optimizer>/. The six corrected debug runs retain the \_\_logv2 suffix. CLIP control folders instead include explicit learning\_rate and weight\_decay fields and have no v2 label. The companion CSV maps every appendix ID to its full relative run directory, actual hyperparameters, Slurm training/evaluation IDs, and final metric files. It also contains all nine original reference runs. Early control submissions canceled solely to correct their folder names are excluded from the result tables; the completed replacement jobs below supply the reported controls.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Completed job provenance for every updated run. All training and evaluation jobs listed completed successfully.}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrrrr}
+\toprule
+ID & Group & Training job & Evaluation job & Learning rate & Weight decay \\
+\midrule
+S1 & v2 & 20844420 & 20844421 & 0.0002 & 0.02 \\
+S2 & v2 & 20844422 & 20844425 & 0.0002 & 0.02 \\
+S3 & v2 & 20844433 & 20844434 & 0.03 & 0.0001 \\
+I1 & v2 & 20844435 & 20844436 & 0.0002 & 0.02 \\
+I2 & v2 & 20844438 & 20844440 & 0.0002 & 0.02 \\
+I3 & v2 & 20844441 & 20844442 & 0.03 & 0.0001 \\
+C1 & Control & 20844683 & 20844685 & 0.0002 & 0.000001 \\
+C2 & Control & 20844690 & 20844692 & 0.003 & 0.0001 \\
+C3 & Control & 20844677 & 20844680 & 0.0002 & 0.0001 \\
+C4 & Control & 20844696 & 20844698 & 0.0003 & 0.0001 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+The baseline source commit was e160adc. The corrected source archive SHA-256 begins 84783e5a6a586f57154e; the full hash and per-file checksums are supplied in provenance.json. Full original loss states are intentionally incompatible with the corrected log-space loss-state version 2, while original model-only checkpoints remain evaluable. The final validation job was 20844296; eleven CPU and eleven GPU regression tests passed, and both active global-contrastive losses completed real training/save/resume/rejection checks. Raw numerical tables, checkpoint diagnostics, source hashes, vector figures, editable document formats, and bibliography entries accompany this appendix.
+
+\subsection{References}
+[1] Radford, A., et al. (2021). Learning Transferable Visual Models From Natural Language Supervision. ICML, PMLR 139, 8748--8763. https://proceedings.mlr.press/v139/radford21a.html
+
+[2] Yuan, Z., Wu, Y., Qiu, Z.-H., Du, X., Zhang, L., Zhou, D., and Yang, T. (2022). Provable Stochastic Optimization for Global Contrastive Learning: Small Batch Does Not Harm Performance. ICML, PMLR 162, 25760--25782. https://proceedings.mlr.press/v162/yuan22b.html
+
+[3] Qiu, Z.-H., Hu, Q., Yuan, Z., Zhou, D., Zhang, L., and Yang, T. (2023). Not All Semantics are Created Equal: Contrastive Self-supervised Learning with Automatic Temperature Individualization. ICML, PMLR 202, 28389--28421. https://proceedings.mlr.press/v202/qiu23a.html
+
+[4] Loshchilov, I., and Hutter, F. (2019). Decoupled Weight Decay Regularization. ICLR. arXiv:1711.05101. https://arxiv.org/abs/1711.05101
+
+[5] PyTorch documentation. torch.logsumexp: numerically stabilized log of summed exponentials. The project used PyTorch 2.4.1+cu121. https://docs.pytorch.org/docs/stable/generated/torch.logsumexp.html
+
+[6] timm model card. resnet50.a1\_in1k: ResNet-50 weights trained on ImageNet-1k. The project used timm 0.9.7. https://huggingface.co/timm/resnet50.a1\_in1k
+

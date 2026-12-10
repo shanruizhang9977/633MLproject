@@ -13,7 +13,8 @@ data/
 checkpoints/
 wandb/
 runs/
-logs/
+/logs/*
+!/logs/.gitkeep
 *.log
 slurm-*.out
 job_output*

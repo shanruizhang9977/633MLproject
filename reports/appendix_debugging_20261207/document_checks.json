@@ -1,0 +1,23 @@
+{
+  "pdf_pages": 10,
+  "pdf_text_characters": 27072,
+  "word_tables": 8,
+  "main_updated_models": 8,
+  "additional_controls": 2,
+  "full_data_records": 19,
+  "metric_formulas_checked": true,
+  "latex_compilation_checked": false,
+  "generated_files": [
+    "appendix_results_and_analysis.pdf",
+    "appendix_results_and_analysis.docx",
+    "appendix_fragment.tex",
+    "appendix_standalone.tex"
+  ],
+  "raw_summary_files_checked": 19,
+  "metric_values_compared": 209,
+  "word_primary_scores_checked": 8,
+  "pdf_no_null_glyphs": true,
+  "unique_run_directories": 19,
+  "all_21_verified_slurm_jobs": "COMPLETED 0:0",
+  "latex_structure_checked": true
+}

@@ -99,7 +99,8 @@ class CLIP(nn.Module):
 
         elif self.ita_type == 'isogclr_new':
             self.criterion = iSogCLR_New_Loss(world_size=world_size, gamma=sogclr_gamma, rho_I=rho_I, rho_T=rho_T, tau_init=tau_init, bsz=bsz,
-                                              use_temp_net=use_temp_net, feature_dim=embed_dim)
+                                              use_temp_net=use_temp_net, feature_dim=embed_dim,
+                                              eta_init=eta_init, beta_u=beta_u)
         else:
             raise NotImplementedError
 
@@ -177,7 +178,8 @@ class CLIP(nn.Module):
                 text_ids = concat_all_gather(text_idx)
             else:
                 image_ids, text_ids = idx, text_idx
-            loss_ita, avg_image_tau, avg_text_tau, cur_eta, grad_tau_image, grad_tau_text, b_I, b_T = self.criterion(image_feat, text_feat, image_ids, text_ids, epoch, max_epoch)
+            gamma_args = {'gamma': gamma} if self.ita_type == 'isogclr_new' else {}
+            loss_ita, avg_image_tau, avg_text_tau, cur_eta, grad_tau_image, grad_tau_text, b_I, b_T = self.criterion(image_feat, text_feat, image_ids, text_ids, epoch, max_epoch, **gamma_args)
             info_dict = {'avg_image_tau':avg_image_tau, 'avg_text_tau':avg_text_tau, 'cur_eta':cur_eta, 
                          'grad_tau_image':grad_tau_image, 'grad_tau_text':grad_tau_text, 'b_I':b_I, 'b_T':b_T}
 

@@ -3,7 +3,7 @@
 ##NECESSARY JOB SPECIFICATIONS
 #SBATCH --time=1:00:00
 #SBATCH --mem=40G
-#SBATCH --output=./job_output_%x.%j
+#SBATCH --output=../logs/job_output_%x.%j.log
 #SBATCH --ntasks=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=8

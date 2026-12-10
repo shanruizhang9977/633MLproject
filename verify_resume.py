@@ -17,6 +17,8 @@ from torch.utils.data import Subset
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'iSogCLR/bimodal_exps'))
 import clip
+import models.losses as active_losses
+from gamma_schedule import gamma_for_epoch
 
 FULL_KEYS = {'model', 'optimizer', 'scheduler', 'scaler', 'criterion_tensors', 'next_epoch',
              'rng_torch', 'rng_cuda', 'rng_numpy', 'rng_python', 'config'}
@@ -42,13 +44,25 @@ def equal(a, b, label):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('mode', choices=['fresh', 'resume', 'reject-model-only'])
+    parser.add_argument('--loss', choices=['sogclr', 'isogclr_new'], default='sogclr')
+    parser.add_argument('--gamma', type=float, default=.8)
+    parser.add_argument('--gamma-final', type=float, default=.2)
+    parser.add_argument('--gamma-schedule', choices=['fixed', 'cosine'], default='fixed')
+    parser.add_argument('--optimizer', choices=['adamw', 'sgd'], default='adamw')
     options = parser.parse_args()
     assert os.environ.get('SLURM_JOB_ID'), 'Run on a GPU compute node'
     assert torch.cuda.is_available() and torch.cuda.device_count() == 1
     print('GPU:', torch.cuda.get_device_name(0), flush=True)
     output = ROOT / 'validation' / f"resume_check_{os.environ['SLURM_JOB_ID']}"
+    if options.loss != 'sogclr':
+        output = output.with_name(output.name + '__' + options.loss)
+    if options.gamma != .8 or options.gamma_schedule != 'fixed':
+        output = output.with_name(output.name + f'__gamma{options.gamma}_{options.gamma_schedule}')
+    if options.optimizer != 'adamw':
+        output = output.with_name(output.name + '__' + options.optimizer)
     output.mkdir(parents=True, exist_ok=True)
     full_path = output / 'resume_latest.pth'
+    model_only_path = output / 'model_only_test.pth'
     reference = None
     if options.mode == 'fresh':
         assert not full_path.exists(), 'Use a new validation output directory'
@@ -57,8 +71,24 @@ if __name__ == '__main__':
         assert FULL_KEYS.issubset(reference)
         assert reference['next_epoch'] == 1
         assert reference['optimizer']['state']
-        assert {'s_I', 's_T', 'b_I', 'b_T', 'mask_neg'}.issubset(reference['criterion_tensors'])
-        assert reference['criterion_tensors']['s_I'].count_nonzero() > 0
+        assert reference['criterion_state_version'] == 2
+        assert reference['criterion_config']['gamma'] == options.gamma
+        assert reference['config']['sogclr_gamma_schedule'] == options.gamma_schedule
+        assert {'log_s_I', 'log_s_T'}.issubset(reference['criterion_tensors'])
+        assert torch.isfinite(reference['criterion_tensors']['log_s_I'][:128]).all()
+        if options.loss == 'isogclr_new':
+            assert {'tau_I', 'tau_T', 'u_I', 'u_T'}.issubset(reference['criterion_tensors'])
+            assert reference['criterion_config']['eta_init'] == 0.03
+            assert reference['criterion_config']['beta_u'] == 0.9
+            assert (reference['criterion_tensors']['tau_I'][:128] != 0.01).any()
+    elif options.mode == 'reject-model-only':
+        # Production saves model-only checkpoints only after epoch 30.
+        # Create this negative-test fixture from the real preflight weights.
+        saved = torch.load(full_path, map_location='cpu', weights_only=False)
+        assert FULL_KEYS.issubset(saved)
+        torch.save({'model': saved['model']}, model_only_path)
+        del saved
+        print('Created model-only test checkpoint:', model_only_path, flush=True)
 
     real_create = clip.create_train_dataset
     clip.create_train_dataset = lambda *a, **kw: Subset(real_create(*a, **kw), range(128))
@@ -78,7 +108,26 @@ if __name__ == '__main__':
             equal(np.random.get_state(), reference['rng_numpy'], 'rng_numpy')
             equal(random.getstate(), reference['rng_python'], 'rng_python')
             print('PASS: model, optimizer, scheduler, AMP scaler, SogCLR tensors and all RNG states restored exactly.', flush=True)
-        return real_train(model, loader, optimizer, tokenizer, epoch, max_epoch, warmup_steps, device, scheduler, scaler, args)
+        expected_gamma = gamma_for_epoch(options.gamma, options.gamma_final, epoch,
+                                         max_epoch, options.gamma_schedule)
+        real_ema = active_losses.log_ema_weights
+        observed_axes = set()
+
+        def checked_ema(logits, sample_ids, log_state, dim, gamma, current_epoch, **kwargs):
+            assert gamma == expected_gamma, (gamma, expected_gamma)
+            assert current_epoch == epoch
+            observed_axes.add(dim)
+            return real_ema(logits, sample_ids, log_state, dim, gamma, current_epoch, **kwargs)
+
+        active_losses.log_ema_weights = checked_ema
+        try:
+            result = real_train(model, loader, optimizer, tokenizer, epoch, max_epoch,
+                                warmup_steps, device, scheduler, scaler, args)
+        finally:
+            active_losses.log_ema_weights = real_ema
+        assert observed_axes == {0, 1}, 'Gamma must reach both normalization directions'
+        print(f'PASS: epoch {epoch+1}, effective gamma={expected_gamma:.12f} in both directions.', flush=True)
+        return result
 
     clip.train = checked_train
 
@@ -97,16 +146,20 @@ if __name__ == '__main__':
     data_root = Path(os.environ['SOGCLR_DATA_ROOT'])
     if options.mode == 'resume':
         # Exercise resubmission with a different Slurm temporary directory.
-        alias = data_root.parent / 'data_after_resubmission'
+        alias = data_root.parent / ('data_after_resubmission_' + output.name)
         alias.symlink_to(data_root, target_is_directory=True)
         data_root = alias
     sys.argv = ['clip.py', '--data_path', str(data_root), '--ann_path', str(ROOT / 'clip_train'),
                 '--train_file', 'cc3m_train_subset.json', '--train_image_root', 'cc3m_subset_100k',
-                '--output_dir', str(output), '--init_model', '--use_amp', '--ita_type', 'sogclr',
-                '--tau_init', '0.01', '--sogclr_gamma', '0.8', '--eta_init', '0.03',
+                '--output_dir', str(output), '--init_model', '--use_amp', '--ita_type', options.loss,
+                '--tau_init', '0.01', '--sogclr_gamma', str(options.gamma), '--eta_init', '0.03',
+                '--sogclr_gamma_final', str(options.gamma_final),
+                '--sogclr_gamma_schedule', options.gamma_schedule,
                 '--sched', 'cosine', '--no-distributed', '--epochs', '30']
+    if options.optimizer == 'sgd':
+        sys.argv += ['--opt', 'sgd', '--lr', '0.03', '--weight_decay', '0.0001', '--momentum', '0.9']
     if options.mode != 'fresh':
-        sys.argv += ['--resume', str(full_path if options.mode == 'resume' else output / 'checkpoint_1.pth')]
+        sys.argv += ['--resume', str(full_path if options.mode == 'resume' else model_only_path)]
     # Reuse the assignment's own CLI parser and path resolution verbatim.
     source = ast.parse(Path(clip.__file__).read_text())
     cli = source.body[-1]
